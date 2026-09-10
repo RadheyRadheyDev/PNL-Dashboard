@@ -1,0 +1,24 @@
+# Named Cloudflare Tunnel — copy to tunnel.yml and fill in the three values.
+#
+# run_share.bat looks for tunnel.yml. If it finds it, it runs your named tunnel
+# (stable hostname, works with Cloudflare Access). If not, it falls back to a
+# random trycloudflare.com URL.
+#
+# Get these from:
+#     cloudflared tunnel create ziron-dashboard
+# which prints the tunnel ID and the path to the credentials file.
+
+# The UUID printed by `cloudflared tunnel create`.
+tunnel: 00000000-0000-0000-0000-000000000000
+
+# Path to the .json written by that same command. Use YOUR Windows username.
+credentials-file: C:\Users\User\.cloudflared\00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  # The hostname you ran `cloudflared tunnel route dns` for. This is the address
+  # your team opens, and the one you attach the Cloudflare Access policy to.
+  - hostname: dashboard.yourdomain.com
+    service: http://127.0.0.1:8501
+
+  # Required last rule: refuse anything that did not match a hostname above.
+  - service: http_status:404

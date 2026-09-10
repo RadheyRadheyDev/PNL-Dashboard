@@ -1,0 +1,15 @@
+streamlit>=1.32
+pandas>=2.0
+numpy>=1.24
+requests>=2.31
+
+# Required to read the real exports, not optional.
+#
+# Two of the three ZIRON files are XLSX archives named ".csv", and pandas has no
+# built-in xlsx reader — it delegates to openpyxl. Without this line read_any()
+# raises "is an Excel workbook, but the reader is missing" and the dashboard
+# cannot open the orders or shipping export at all.
+#
+# This is the one dependency added beyond the four the handoff §9 allows. There
+# is no way to read the user's actual data without it.
+openpyxl>=3.1

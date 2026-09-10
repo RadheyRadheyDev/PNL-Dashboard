@@ -1,0 +1,24 @@
+.venv/
+__pycache__/
+*.pyc
+screenshot_*.png
+.streamlit/secrets.toml
+
+# Meta credentials and the dashboard password -- never commit these
+.env
+
+# Cloudflare tunnel config points at your credentials file
+tunnel.yml
+
+# Downloaded tunnel binary (~70MB), fetched on demand by run_share.bat
+cloudflared.exe
+*.cloudflared/
+
+# Fresh-start deploy: don't ship any pre-existing order data.
+# Render's disk is wiped on restart anyway -- upload data through the
+# dashboard once it's live, or drop files back here for local use.
+data/*
+MISSING_SKU_COSTS.csv
+
+# Previous session's outputs -- contains real Ziron exports and screenshots
+Claude outputs/

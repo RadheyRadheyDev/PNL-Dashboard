@@ -1,0 +1,66 @@
+# Streamlit's own accent, so its widgets agree with the page.
+#
+# Without this the tab underline, the Brand chips, links and slider handles all
+# render in Streamlit's default red — the same red the dashboard uses to mean
+# "RTO" and "negative profit". A red that means loss in one place and "this
+# control is selected" in another is not a palette, it is a collision. Blue is
+# the neutral accent from the same validated set.
+[theme]
+primaryColor = "#2a78d6"
+
+# The surface the palette was measured against.
+#
+# Every hue on this page was checked for colour-blind separation and contrast
+# against a light surface. Streamlit 1.62 exposes no theme attribute and paints
+# white even when the OS asks for dark, so a CSS media query cannot tell what
+# surface it is actually drawing on. Declaring the surface removes the guess.
+# Switching to dark means re-stepping the six funnel hues and re-running the
+# validator, not flipping this line.
+base = "light"
+
+# --- The sidebar is its own surface -----------------------------------------
+#
+# Darkening it makes the sidebar a SECOND surface, and the palette above was
+# measured against white — so nothing here is inherited by assumption. Every
+# colour the sidebar draws is restated and was checked against #111827:
+#
+#   body #e6e9ef 14.6:1 · muted #a8b3c4 8.4:1 · accent #3987e5 4.9:1
+#   red #e66767 5.5:1 · green #0ca30c 5.3:1 · amber #fab219 9.7:1
+#
+# All clear WCAG AA for text. The two that mattered: the light-surface accent
+# #2a78d6 drops to 3.4:1 here so it is re-stepped to #3987e5, and the critical
+# red #d03b3b to 3.2:1 so alerts use #e66767. Using the light values would have
+# left the file-read errors — the loudest thing this sidebar has to say — the
+# hardest thing on it to read.
+#
+# Scoped to [theme.sidebar] on purpose: the main pane, the tables and the funnel
+# stay on the white surface their hues were validated against.
+[theme.sidebar]
+backgroundColor          = "#111827"
+secondaryBackgroundColor = "#1e293b"
+textColor                = "#e6e9ef"
+borderColor              = "#2b3648"
+primaryColor             = "#3987e5"
+linkColor                = "#7fb3f0"
+codeBackgroundColor      = "#1e293b"
+codeTextColor            = "#a8b3c4"
+
+# Alert families, re-stepped for the dark ground.
+redColor              = "#e66767"
+redTextColor          = "#f0a3a3"
+redBackgroundColor    = "#3a1d1d"
+greenColor            = "#0ca30c"
+greenTextColor        = "#7fd47f"
+greenBackgroundColor  = "#12301a"
+orangeColor           = "#fab219"
+orangeTextColor       = "#f5cd7a"
+orangeBackgroundColor = "#3a2c10"
+yellowColor           = "#fab219"
+yellowTextColor       = "#f5cd7a"
+yellowBackgroundColor = "#3a2c10"
+blueColor             = "#3987e5"
+blueTextColor         = "#9cc4f2"
+blueBackgroundColor   = "#16273f"
+grayColor             = "#a8b3c4"
+grayTextColor         = "#a8b3c4"
+grayBackgroundColor   = "#1e293b"
