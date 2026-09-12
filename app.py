@@ -219,20 +219,56 @@ st.markdown(
       .funnel-fill  { height: 5px; border-radius: 3px; background: var(--hue); }
       .funnel-base  { font-size: .68rem; opacity: .68; }
 
-      /* Tabs — four flat words with a thin underline gave no sense of being a
-         control. These read as a segmented switch. */
+      /* Tabs. TWO levels: the outer pair says which question you are asking,
+         the inner pair which cut of it. They are sized apart on purpose — at
+         the same weight, six tabs read as one flat list of six and the
+         grouping does nothing.
+
+         Selectors matter here. Streamlit 1.62 dropped `data-baseweb="tab"`;
+         the hooks are now `[data-testid="stTab"]` and `[role="tablist"]`, and
+         a nested tab set sits inside `[data-testid="stTabPanel"]`. Keyed only
+         on the old attribute, every rule below silently did nothing — the
+         rendered tabs measured 14px/400 with no padding, which is the browser
+         default, not this design. The old attribute is kept alongside so an
+         older runtime is still styled. */
+      .stTabs [role="tablist"],
       .stTabs [data-baseweb="tab-list"] {
         gap: .15rem; border-bottom: 1px solid var(--line);
       }
+      .stTabs [data-testid="stTab"],
       .stTabs [data-baseweb="tab"] {
-        padding: .5rem 1rem; font-weight: 600; font-size: .92rem;
-        border-radius: 8px 8px 0 0;
+        padding: .5rem 1.15rem !important; font-weight: 700 !important;
+        font-size: 1rem !important; border-radius: 8px 8px 0 0;
       }
+      .stTabs [data-testid="stTab"] p,
+      .stTabs [data-baseweb="tab"] p {
+        font-weight: 700 !important; font-size: 1rem !important;
+      }
+      .stTabs [data-testid="stTab"]:hover,
       .stTabs [data-baseweb="tab"]:hover {
         background: color-mix(in srgb, var(--accent) 8%, transparent);
       }
+      .stTabs [data-testid="stTab"][aria-selected="true"],
+      .stTabs [data-baseweb="tab"][aria-selected="true"],
       .stTabs [aria-selected="true"] {
         background: color-mix(in srgb, var(--accent) 12%, transparent);
+        box-shadow: inset 0 -2px 0 0 var(--accent);
+      }
+
+      /* Inner pair — one step quieter, so the hierarchy is visible at a
+         glance. Sitting inside a tab panel is what makes it the inner one. */
+      .stTabs [data-testid="stTabPanel"] [role="tablist"] {
+        gap: .1rem; margin-top: .1rem;
+      }
+      .stTabs [data-testid="stTabPanel"] [data-testid="stTab"] {
+        padding: .3rem .8rem !important; font-weight: 600 !important;
+        font-size: .84rem !important; border-radius: 7px 7px 0 0;
+      }
+      .stTabs [data-testid="stTabPanel"] [data-testid="stTab"] p {
+        font-weight: 600 !important; font-size: .84rem !important;
+      }
+      .stTabs [data-testid="stTabPanel"] [data-testid="stTab"][aria-selected="true"] {
+        background: color-mix(in srgb, var(--accent) 9%, transparent);
         box-shadow: inset 0 -2px 0 0 var(--accent);
       }
 
@@ -1698,9 +1734,27 @@ else:
     )
     _group_note_label = "Marketing Spend is prorated by state, not measured"
 
-tab_campaign, tab_group, tab_month, tab_week = st.tabs(
-    ["Campaign P&L", group_tab_title, "Month P&L", "Week P&L"]
-)
+# The four tables answer two different questions, and as four peer tabs they
+# looked like one list of four. Grouped, the page asks which question first.
+#
+#   Performance — the same book cut by the levers you can pull: which campaign,
+#                 which state. This is where a decision gets made.
+#   Trends      — the same book cut by time. This is where you notice something
+#                 changed.
+#
+# Nothing about the tables themselves changes; only which one you reach first.
+tab_performance, tab_trends = st.tabs(["Performance", "Trends"])
+
+with tab_performance:
+    st.caption(f"Where the money came from — by campaign, and by "
+               f"{group_label.lower()}.")
+    tab_campaign, tab_group = st.tabs(["Campaign P&L", group_tab_title])
+
+with tab_trends:
+    st.caption("The same book on a time axis. Rows are the period the orders "
+               "were **placed** in, carrying everything that later happened "
+               "to them.")
+    tab_month, tab_week = st.tabs(["Month P&L", "Week P&L"])
 
 with tab_campaign:
     render_tab(

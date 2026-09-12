@@ -426,9 +426,17 @@ try:
                 check("INR grouping visible in the KPI strip", "₹" in body and "," in body)
 
                 tab_labels = [t.inner_text() for t in tab.query_selector_all("[role='tab']")]
-                check("all four P&L tabs render",
-                      tab_labels == ["Campaign P&L", "State P&L",
-                                     "Month P&L", "Week P&L"], str(tab_labels))
+                check("the two groups are the outer tabs",
+                      tab_labels[:2] == ["Performance", "Trends"], str(tab_labels[:2]))
+                check("all four P&L tabs render beneath them",
+                      set(tab_labels) == {"Performance", "Trends", "Campaign P&L",
+                                          "State P&L", "Month P&L", "Week P&L"},
+                      str(tab_labels))
+                check("Campaign and State sit under Performance, Month and Week "
+                      "under Trends",
+                      tab_labels.index("Campaign P&L") < tab_labels.index("Month P&L")
+                      and tab_labels.index("State P&L") < tab_labels.index("Week P&L"),
+                      "DOM order follows the outer tab each pair belongs to")
 
                 # st.dataframe draws to a canvas, so its cells never reach the DOM.
                 # Assert the widget mounted; the table's *contents* are covered
@@ -857,6 +865,18 @@ check("periods group on ORDER date, never dispatch date",
 _app_period = (HERE / "app.py").read_text(encoding="utf-8")
 check("both tabs are wired into the page",
       '"Month P&L", "Week P&L"' in _app_period)
+check("the four tables are grouped two and two, not four abreast",
+      'st.tabs(["Performance", "Trends"])' in _app_period
+      and 'st.tabs(["Campaign P&L", group_tab_title])' in _app_period
+      and 'st.tabs(["Month P&L", "Week P&L"])' in _app_period,
+      "Performance = campaign + state; Trends = month + week")
+check("the two levels are styled apart, so six tabs do not read as one row",
+      '[data-testid="stTabPanel"] [data-testid="stTab"]' in _app_period,
+      "the inner pair is quietened by sitting inside a tab panel")
+check("tab CSS keys on the attribute this Streamlit actually emits",
+      '[data-testid="stTab"]' in _app_period and '[role="tablist"]' in _app_period,
+      "1.62 dropped data-baseweb on tabs; keyed only on it, every tab rule "
+      "silently does nothing and the tabs render at browser defaults")
 check("and the page says the rows are the period orders were PLACED in",
       "orders were **placed** in" in _app_period,
       "not 'what shipped this period', which would split spend from revenue")
@@ -1123,8 +1143,29 @@ check("every goto has a matching label",
               if re.match(r"^:[A-Za-z_]", _l.strip())}))
 
 _ignore = (HERE / ".gitignore").read_text(encoding="utf-8")
+_ignore_lines = {_l.strip() for _l in _ignore.splitlines()
+                 if _l.strip() and not _l.strip().startswith("#")}
+
+
+def _ignored(path: str) -> bool:
+    """
+    True when .gitignore covers this path — by its own name, or by a rule on a
+    directory above it.
+
+    Asserting the literal spelling was wrong: `data/*` protects data/ziron/ at
+    least as well as naming it does, and the stricter file failed the check
+    that exists to reward being strict.
+    """
+    parts = path.rstrip("/").split("/")
+    for i in range(1, len(parts) + 1):
+        stem = "/".join(parts[:i])
+        if {stem, stem + "/", stem + "/*", stem + "/**"} & _ignore_lines:
+            return True
+    return False
+
+
 for _secret in (".env", "tunnel.yml", "data/ziron/"):
-    check(f"`{_secret}` is gitignored", _secret in _ignore,
+    check(f"`{_secret}` is gitignored", _ignored(_secret),
           "customer PII and credentials must never be committed")
 
 # ---------------------------------------------------------------------------
