@@ -395,6 +395,24 @@ def _require_access() -> None:
                 st.rerun()
             else:
                 st.error("Incorrect password.", icon="🚫")
+
+    # Streamlit's text_input has no autofocus kwarg, so the only way to put
+    # the cursor in the field is a script. components.html renders in its own
+    # iframe, but same-origin lets it reach back into the page that embeds
+    # it — the gate is the only thing on screen (st.stop() below), so there
+    # is nothing else a bare `input[type=password]` selector could focus by
+    # mistake.
+    import streamlit.components.v1 as components
+
+    components.html(
+        "<script>"
+        "setTimeout(function () {"
+        "  var el = window.parent.document.querySelector('input[type=\"password\"]');"
+        "  if (el) el.focus();"
+        "}, 80);"
+        "</script>",
+        height=0,
+    )
     st.stop()
 
 
