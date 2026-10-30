@@ -1254,6 +1254,22 @@ def quality_note(icon: str, text: str) -> None:
     _quality_notes.append((icon, text))
 
 
+# Collected rather than printed immediately — on a messy upload more than one
+# of these can fire at once (bad product identity AND mangled order IDs AND a
+# disjoint logistics file are independent failures), and stacking them as
+# separate full-width red boxes is exactly the problem the comment above
+# already solved for quality_notes, just one tier up. The worst one still
+# renders in full and first; anything else folds into one expander instead of
+# pushing the KPI strip another screen down. See the render call below the
+# ziron/else block.
+_blockers: list[tuple[str, str]] = []
+
+
+def blocker(icon: str, text: str) -> None:
+    """Queue a top-of-page blocker (see _blockers above)."""
+    _blockers.append((icon, text))
+
+
 # --- Blocker B1: metrics this data cannot support -------------------------
 # Deliberately the first thing under the title. A reader who takes one glance at
 # the KPI strip must not walk away with a CM1 they think is real.
@@ -1270,13 +1286,13 @@ if blocked:
             f"{cost_basis['sku_refs']:,} SKU line references were read from the "
             "fulfilment export, so blocker B1 is closed."
         )
-    st.error(
+    blocker(
+        "🚫",
         f"**COGS and CM1 are shown as “—” rather than ₹0 — blocker {_code}.**  \n"
         f"{_reason[0].upper() + _reason[1:]}. So **CM1 is not computable and "
         "Profit below excludes product cost** — it is an upper bound, not a "
         f"margin.{_resolved}  \n"
         f"**To unblock:** {_fix}",
-        icon="🚫",
     )
 elif cost_basis.get("sku_refs"):
     _caveats = []
@@ -1328,7 +1344,8 @@ if profile == "ziron":
     # the wrong cause confidently sends people to check the wrong thing.
     if health.get("foreign_book"):
         _cover = health.get("foreign_book_coverage", 0.0)
-        st.error(
+        blocker(
+            "🛑",
             "**The logistics files describe a different set of orders.** The "
             "Freight and Fulfilment exports match *each other* almost perfectly "
             "and match **none** of the orders in the Orders export. A stale file "
@@ -1345,7 +1362,6 @@ if profile == "ziron":
                f"**{_cover:.1%}** of the order book, so a wider logistics "
                "export is probably needed as well."
                if _cover and _cover < 0.5 else ""),
-            icon="🛑",
         )
 
     if health.get("campaigns_repaired"):
@@ -1364,7 +1380,8 @@ if profile == "ziron":
     _mangled = health.get("ids_mangled_in_orders", 0)
     _repaired = health.get("ids_repaired", 0)
     if _mangled:
-        st.error(
+        blocker(
+            "🛑",
             f"**{_mangled:,} order IDs in the Orders export have been damaged by "
             "Excel.** They are stored as `1.02619E+15` instead of the full "
             "16-digit number, so the trailing digits are gone from the file and "
@@ -1374,7 +1391,6 @@ if profile == "ziron":
             "**Fix at source:** re-export the orders file without opening it in "
             "Excel, or set that column to *Text* before saving. If you must "
             "open it, use Data → From Text/CSV and mark the ID column as Text.",
-            icon="🛑",
         )
     if _repaired:
         quality_note(
@@ -1389,9 +1405,9 @@ if profile == "ziron":
     # is the loudest thing on the page because the alternative — accepting it —
     # would put five-figure freight on every order and look authoritative.
     if health.get("freight_rejected"):
-        st.error(
+        blocker(
+            "🛑",
             f"**Logistic Spend has been withheld.** {health['freight_rejected']}",
-            icon="🛑",
         )
 
     # Both from `view`, not one from each: they appear in the same sentence, so
@@ -1416,7 +1432,8 @@ if profile == "ziron":
     _absent = health.get("orders_absent_from_fulfilment", 0)
     _absent_pct = (_absent / _ingested) if _ingested else 0.0
     if _absent and _absent_pct > 0.33:
-        st.error(
+        blocker(
+            "🛑",
             f"**{_absent:,} of {_ingested:,} orders ({_absent_pct:.0%}) are not "
             "in the Fulfilment export, and are therefore counted as "
             "Cancelled.** That is the rule working as intended when the export "
@@ -1426,7 +1443,6 @@ if profile == "ziron":
             "their revenue and freight are missing from every figure below.  \n"
             "**Check first:** does the Fulfilment export span the same dates as "
             "the Orders export?",
-            icon="🛑",
         )
     elif _absent:
         quality_note(
@@ -1468,7 +1484,8 @@ elif _ingested and _unmatched / _ingested > 0.5:
     # A schema that validates can still join to nothing. Mixing a real orders
     # export with fulfilment data from a different book produces a page full
     # of confident zeros, which is far more dangerous than a crash.
-    st.error(
+    blocker(
+        "🚫",
         f"**{_unmatched:,} of {_ingested:,} orders ({_unmatched / _ingested:.0%}) "
         "have no matching fulfilment record.** Order IDs in the orders file are "
         "not found in the fulfilment file, so those orders have no status, no "
@@ -1476,7 +1493,6 @@ elif _ingested and _unmatched / _ingested > 0.5:
         "This usually means the four files are from different systems, different "
         "date ranges, or that only some of them have been replaced with your own "
         "data while the rest are still the bundled samples.",
-        icon="🚫",
     )
     with st.expander("Compare the ID formats", expanded=True):
         left, right = st.columns(2)
@@ -1493,6 +1509,25 @@ elif _ingested and _unmatched / _ingested > 0.5:
             "If these look like different ID schemes, the two exports are not "
             "describing the same orders. Replace all four sources together."
         )
+
+# One banner, not a stack. The worst blocker (first appended, in the order
+# the checks above already run in) renders in full; anything else folds into
+# one expander instead of pushing the KPI strip another screen down — the
+# severity and the exact wording are unchanged, only how many full-width red
+# boxes a messy upload produces before the first number is visible.
+if _blockers:
+    _icon0, _text0 = _blockers[0]
+    st.error(_text0, icon=_icon0)
+    if len(_blockers) > 1:
+        _rest = _blockers[1:]
+        with st.expander(
+            f"🛑 {len(_rest)} more blocking issue{'s' if len(_rest) != 1 else ''} "
+            "— numbers below may still be wrong",
+            expanded=False,
+        ):
+            for _icon, _text in _rest:
+                st.markdown(f"{_icon} {_text}")
+                st.divider()
 
 # Spend that joins to nothing is its own silent failure: every campaign shows
 # ₹0 Marketing Spend, ROI reads "—", and Profit quietly equals CM2. That looks
