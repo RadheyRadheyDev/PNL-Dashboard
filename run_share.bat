@@ -33,8 +33,14 @@ REM the PATH of an already-open window: the tool is on disk but `where` cannot
 REM see it until a new terminal is opened. That is indistinguishable from "not
 REM installed" and is a genuinely confusing dead end.
 
+REM Captured as a full path, not the bare word "cloudflared": cmd.exe only
+REM auto-appends .exe and searches PATH for an UNQUOTED command token. Every
+REM use of %CFD% below is quoted (correctly, in case of spaces elsewhere on
+REM a user's machine), and a quoted bare "cloudflared" with no extension
+REM fails to resolve even though the unquoted word would. `where` already
+REM did the PATH search; this just keeps its answer instead of discarding it.
 set "CFD="
-where cloudflared >nul 2>nul && set "CFD=cloudflared"
+for /f "delims=" %%W in ('where cloudflared 2^>nul') do if not defined CFD set "CFD=%%W"
 if not defined CFD if exist "cloudflared.exe" set "CFD=%~dp0cloudflared.exe"
 if not defined CFD if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\cloudflared.exe" set "CFD=%LOCALAPPDATA%\Microsoft\WinGet\Links\cloudflared.exe"
 REM !VAR! rather than %VAR%: "Program Files (x86)" contains a ")" that CMD's
@@ -148,7 +154,12 @@ REM anything else that can route to this machine - a path that skips Cloudflare
 REM Access entirely, which is a quiet way to lose the protection you just set up.
 
 echo [4/5] Starting the dashboard on http://localhost:8501 ...
-start "D2C dashboard" /min cmd /c "\"%~dp0.venv\Scripts\python.exe\" -m streamlit run \"%~dp0app.py\" --server.port 8501 --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false"
+REM No inner "cmd /c" wrapper: cmd.exe does not treat \" as an escaped quote
+REM the way C/shell do, so nesting one quoted cmd /c string inside another
+REM silently mangles the python.exe path into an unrecognized command. `start`
+REM can launch the exe directly with its own quoted args, which sidesteps the
+REM nested-quoting problem entirely.
+start "D2C dashboard" /min "%~dp0.venv\Scripts\python.exe" -m streamlit run "%~dp0app.py" --server.port 8501 --server.address 127.0.0.1 --server.headless true --browser.gatherUsageStats false
 
 echo       waiting for it to come up...
 set /a _tries=0

@@ -32,17 +32,23 @@ __all__ = [
     "clean_and_merge", "attach_meta_spend", "campaign_pnl", "state_pnl",
     "build_totals", "fetch_meta_campaigns", "demo_meta_campaigns",
     "format_inr", "format_pct", "format_ratio", "PNL_COLUMNS", "ORGANIC",
-    "read_any", "sniff_format", "diagnose_sources", "SOURCE_SCHEMA",
+    "read_any", "sniff_format", "diagnose_sources", "COST_SCHEMA",
     "detect_profile", "profile_schema", "blocked_metrics", "zone_pnl",
     "group_pnl", "group_tab", "has_geography", "PROFILES", "ZIRON_SCHEMA",
     "BLOCKED_METRICS", "SHIPPING_SCOPE", "ZONE_UNKNOWN", "STATE_UNKNOWN",
     "fetch_meta_regions", "region_spend_map", "canonical_state",
     "load_credentials", "mask_account", "ENV_FILENAME", "TOKEN_KEY", "ACCOUNT_KEY",
     "reconcile_dispatch_window", "view_health", "SHIPPED_STATUSES",
-    "ICARRY_SCHEMA", "column_index", "META_GST_RATE", "build_id_recovery",
+    "SHIPROCKET_SCHEMA", "column_index", "META_GST_RATE",
+    "build_id_recovery",
     "brand_column", "brand_options", "filter_brands", "BRAND_ALIASES",
+    "shipping_partner_column", "shipping_partner_options",
+    "filter_shipping_partner", "SHIPPING_PARTNER_ALIASES",
+    "SHIPPING_PARTNER_UNASSIGNED",
     "period_pnl", "PERIOD_UNDATED",
     "parse_accounts", "fetch_meta_campaigns_multi", "fetch_meta_regions_multi",
+    "load_shopify_credentials", "fetch_shopify_orders",
+    "SHOPIFY_DOMAIN_KEY", "SHOPIFY_TOKEN_KEY", "SHOPIFY_API_VERSION",
 ]
 
 # ---------------------------------------------------------------------------
@@ -200,6 +206,8 @@ _SHIPMENT_STATUS_MAP = {
     "pickupinitiated": STATUS_PENDING,
     "outforpickup": STATUS_PENDING,
     "pickupcompleted": STATUS_IN_TRANSIT,
+    # Shiprocket's own spelling for the same not-yet-dispatched state.
+    "neworder": STATUS_PENDING,
 
     # Was falling through the map into Pending, which said "nothing has happened
     # yet" about a parcel that had shipped and been paid for.
@@ -207,6 +215,11 @@ _SHIPMENT_STATUS_MAP = {
     "lost": STATUS_LOST,
     "lostintransit": STATUS_LOST,
     "shipmentlostintransit": STATUS_LOST,
+
+    # Shiprocket's NDR (non-delivery report) on an RTO leg — still an RTO, the
+    # parcel is coming back via a failed-delivery attempt rather than straight
+    # transit.
+    "rtondr": STATUS_RTO,
 }
 
 # Fallback for orders with no shipping row at all.
@@ -235,6 +248,28 @@ _ORDER_STATUS_FALLBACK = {
     "shipmentlost": STATUS_LOST,
     "shipped": STATUS_IN_TRANSIT,
     "completed": STATUS_DELIVERED,
+    # --- Shopify ------------------------------------------------------------
+    # Shopify writes TWO status columns and neither speaks SmartBiz's language:
+    # Financial Status (paid / pending / refunded / voided / …) and Fulfillment
+    # Status (fulfilled / unfulfilled / partial / restocked). Both land here
+    # because either may be the column a given export carries.
+    #
+    # "fulfilled" is read as In Transit, not Delivered. It means the MERCHANT
+    # marked it shipped; only the courier knows whether it arrived, and this map
+    # is consulted only when no courier record exists — exactly the case where
+    # believing the merchant would mint revenue out of a checkout flag.
+    "voided": STATUS_CANCELLED,
+    "expired": STATUS_CANCELLED,
+    "refunded": STATUS_CANCELLED,
+    "partiallyrefunded": STATUS_CANCELLED,
+    "restocked": STATUS_CANCELLED,
+    "paid": STATUS_PENDING,
+    "authorized": STATUS_PENDING,
+    "partiallypaid": STATUS_PENDING,
+    "unfulfilled": STATUS_PENDING,
+    "unpaid": STATUS_PENDING,
+    "fulfilled": STATUS_IN_TRANSIT,
+    "partial": STATUS_IN_TRANSIT,
 }
 
 # The handoff contradicts itself on one order, and the contradiction is worth a
@@ -288,8 +323,10 @@ GRAND_TOTAL = "Grand Total"
 # emitted as NaN so they render as an em dash everywhere and export as an empty
 # cell — never as a plausible zero.
 BLOCKED_METRICS: dict[str, frozenset] = {
-    "sample": frozenset(),
     "ziron": frozenset({"COGS", "CM1"}),
+    # Same shape as ziron: the Shopify orders export carries no product
+    # identity the engine reads, so cost still comes from the fulfilment file.
+    "shopify": frozenset({"COGS", "CM1"}),
 }
 
 COST_BLOCKED = frozenset({"COGS", "CM1"})
@@ -477,37 +514,18 @@ def _tidy(frame: pd.DataFrame) -> pd.DataFrame:
 # What each source must provide, and the header spellings accepted for it.
 # Matching is case/space/underscore-insensitive on top of these aliases.
 
-SOURCE_SCHEMA: dict[str, dict[str, tuple]] = {
-    "orders": {
-        "Order ID":    ("Order ID", "OrderId", "order_id", "Order ID(Text)", "Order Id"),
-        "Order Date":  ("Order Date", "OrderDate", "order_date", "Date"),
-        "Campaign ID": ("Campaign ID", "CampaignId", "campaign_id", "Campaign"),
-    },
-    "fship": {
-        "Order ID":          ("Order ID", "OrderId", "order_id", "Order ID(Text)"),
-        "SKU":               ("SKU", "Sku", "sku", "Product", "Item"),
-        "Qty":               ("Qty", "Quantity", "qty", "Units"),
-        "Status":            ("Status", "Order Status", "status", "Shipment_Status"),
-        "Total_Order_Value": ("Total_Order_Value", "Total Order Value", "TOV",
-                              "Total Order Amount", "Order Value"),
-        "State":             ("State", "state", "Ship State"),
-    },
-    "cost": {
-        "SKU":        ("SKU", "Sku", "sku", "Product"),
-        "Cost Price": ("Cost Price", "CostPrice", "cost_price", "Cost", "Unit Cost"),
-    },
-    "shipping": {
-        "OrderId":               ("OrderId", "Order ID", "order_id", "Order ID(Text)"),
-        "Total_Freight_Charges": ("Total_Freight_Charges", "Total Freight Charges",
-                                  "Freight", "Charges", "Amount", "Shipment_Charge"),
-    },
+# The SKU cost master's shape is identical across every aggregator — nothing
+# else reads it, so it has never needed a per-profile alias table. Shared
+# globally rather than nested under any one profile's schema.
+COST_SCHEMA: dict[str, tuple] = {
+    "SKU":        ("SKU", "Sku", "sku", "Product"),
+    "Cost Price": ("Cost Price", "CostPrice", "cost_price", "Cost", "Unit Cost"),
 }
 
-# The ZIRON export is a different shape, not a broken version of the same one:
-# three files instead of four, delivery truth in the shipping file, no product
-# identifier and no geography. Validating it against SOURCE_SCHEMA would report
-# a missing fulfilment file and five absent columns, which is noise rather than
-# a finding. It gets its own alias table.
+# The ZIRON export is a different shape from a classic four-file orders +
+# fulfilment + cost + freight layout: three files instead of four, delivery
+# truth in the shipping file, no product identifier and no geography. It gets
+# its own alias table.
 #
 # There is deliberately no "fship" entry — ZIRON has no fulfilment export — and
 # deliberately no "cost" entry: the cost master exists but is unusable (32 rows,
@@ -579,65 +597,92 @@ ZIRON_SCHEMA: dict[str, dict[str, tuple]] = {
     },
 }
 
-# --- iCarry: one file carries fulfilment AND freight -------------------------
-# ZIRON needs two uploads because its aggregator splits the job: a fulfilment
-# export with status and geography, and a separate courier billing export with
-# freight. iCarry puts both in one sheet, so the freight slot is empty and the
-# fulfilment slot does double duty.
+# --- Shiprocket: same Smartbiz orders spine as Fship, one shipment sheet -----
+# Smartbiz is the orders export, exactly as it is for Fship — same
+# "Order ID(Text)", "Order Date", "Campaign ID", "Order Status", "Total Order
+# Amount" columns, so the orders schema is reused unchanged. The Shiprocket
+# export is the shipment side: one sheet carries status, geography, SKU and
+# freight together, so there is no separate Freight slot.
 #
-# The seller specified this layout by column letter rather than by header, so
-# every role carries an "@X" positional fallback alongside the usual name
-# aliases. Names are tried first (see _pick_column) — the letters are the
-# safety net, not the primary key, because a column inserted upstream shifts
-# every letter after it and nothing about that failure is loud.
+# A seller with no Smartbiz export of their own still works: if clean_and_merge
+# is handed an empty orders frame under this profile, it reads the Shiprocket
+# sheet twice — once as a fallback order spine, once as the fulfilment/freight
+# source — and every order reads Organic for lack of a campaign id. See the
+# shiprocket branch there.
 #
-#     D  State            F  Order ID        H  SKU
-#     M  Order value      N  Logistic charges R  Order status
-#
-# One row per order, confirmed by the seller. If a file arrives with an order
-# repeated, clean_and_merge collapses it and says so rather than summing an
-# order value into a phantom.
-ICARRY_SCHEMA: dict[str, dict[str, tuple]] = {
-    "orders": dict(ZIRON_SCHEMA["orders"]),
+# One row per order-LINE, not per order: a multi-SKU order repeats its
+# order-level fields (Order Total, Freight Total Amount, COD Charges) on
+# every line, so they are collapsed with max rather than summed, never
+# double-counted across a multi-line order.
+SHIPROCKET_SCHEMA: dict[str, dict[str, tuple]] = {
+    "orders": dict(ZIRON_SCHEMA["orders"]) | {
+        # Smartbiz's own "Order Date" is tried first — same rule every other
+        # profile follows. The other two are the fallback-only case, where
+        # there is no Smartbiz export and the Shiprocket sheet is read twice
+        # (see clean_and_merge): "Channel Created At" is when the customer
+        # placed the order, matching the ad click; "Shiprocket Created At"
+        # (when the order reached the courier, up to two days later) is the
+        # last resort.
+        "Order Date": ZIRON_SCHEMA["orders"]["Order Date"]
+                      + ("Channel Created At", "Shiprocket Created At"),
+    },
     "fship": {
-        # "Client Order Id" is what iCarry's shipments_report actually calls it.
-        "Order ID": ("Client Order Id", "Client Order ID", "Client_Order_Id",
-                     "Order_Id", "Order ID(Text)", "Order ID", "OrderId",
-                     "order_id", "AWB Order ID", "@F"),
-        "State":    ("State", "state", "Ship State", "Delivery State",
-                     "Consignee State", "@D"),
-        "Status":   ("Status", "status", "Order Status", "Shipment Status",
-                     "Shipment_Status", "Delivery Status", "@R"),
-        "TOV":      ("Order Value", "Order_Value", "order_value", "Invoice Value",
-                     "Total Order Value", "COD Amount", "@M"),
-        "Freight":  ("Logistic Charges", "Logistics Charges", "Logistic_Charges",
-                     "Freight Charges", "Total_Freight_Charges",
-                     "Shipping Charges", "@N"),
-        "City":     ("City", "city", "Ship City", "Consignee City"),
-        "SKU":      ("SKU", "Sku", "sku", "Product Name", "Product_Name", "Item",
-                     "@H"),
-        # Deliberately NO positional fallback. The seller named a column for SKU
-        # and not for quantity, and guessing a letter here would invent units:
-        # a wrong Qty multiplies straight into COGS, unlike a wrong SKU which
-        # simply fails to find a price and is reported. With no Qty column,
-        # _explode_lines defaults to 1 per SKU — correct for a one-row-per-order
-        # sheet with comma-separated SKUs.
-        "Qty":      ("Quantity", "Qty", "qty", "Units"),
+        "Order ID": ("Order ID",),
+        "State":    ("Address State",),
+        "City":     ("Address City",),
+        "Status":   ("Status",),
+        "TOV":      ("Order Total",),
+        # Freight Total Amount + COD Charges + WhatsApp Tracking Charges +
+        # WhatsApp Tracking Tax, summed in _prepare_shiprocket_logistics
+        # before this role is ever read.
+        "Freight":  ("_shiprocket_logistics",),
+        "SKU":      ("Master SKU",),
+        "Qty":      ("Product Quantity",),
     },
 }
 
-PROFILES: dict[str, dict] = {
-    "sample": {
-        "label": "Sample / 4-file",
-        "schema": SOURCE_SCHEMA,
-        "blocked": BLOCKED_METRICS["sample"],
-        "group_key": "state",
-        "group_label": "State",
-        "tab_title": "State P&L",
-        "description": "Orders + Fulfilment + SKU costs + Freight. Status, order "
-                       "value, products and geography all come from the "
-                       "fulfilment export.",
+# --- Shopify: the same Fship pair, a different order spine -------------------
+# Fulfilment and Freight are byte-identical to the Fship (ziron) profile — the
+# aggregator has not changed, only where the orders come from. Everything below
+# is about the ORDERS export, which differs from SmartBiz in four ways that all
+# need handling and are handled in _shopify_orders():
+#
+#   1. One row per LINE ITEM, with the order-level columns filled only on the
+#      first row of each order. Read raw, most rows look like an order with no
+#      id and no total.
+#   2. Two identifiers, and only the seller knows which one reached Fship:
+#      "Name" (#25239) and "Id" (6936076452024). The join is picked by which
+#      one actually matches, not by assumption.
+#   3. Two status columns, Financial and Fulfillment, neither using SmartBiz's
+#      vocabulary. Both are in _ORDER_STATUS_FALLBACK.
+#   4. NO campaign id. Shopify's standard export has nowhere to put one. It
+#      arrives instead through the optional "Total sales by UTM campaign name"
+#      report — see _shopify_campaigns() — and without that report the Campaign
+#      tab has a single Organic row, which is honest rather than useful.
+SHOPIFY_SCHEMA: dict[str, dict[str, tuple]] = {
+    "orders": {
+        # "Order ID(Text)" first: _shopify_orders writes the chosen identifier
+        # into that name, so the rest of the pipeline sees the same role it
+        # sees under SmartBiz. The raw columns follow as a fallback.
+        "Order ID": ("Order ID(Text)", "Name", "Order name", "Id", "Order ID",
+                     "order_id"),
+        "Order Date": ("Created at", "Created At", "created_at", "Paid at",
+                       "Processed At", "Order Date"),
+        # Present only when the UTM report has been merged in; absent from a
+        # plain Shopify export, which is the normal case.
+        "Campaign ID": ("Campaign ID", "UTM campaign name", "utm_campaign",
+                        "Campaign"),
+        "Order Status": ("Financial Status", "financial_status",
+                         "Fulfillment Status", "fulfillment_status", "Status"),
+        "Total Order Amount": ("Total", "Total Price", "total_price",
+                               "Total Order Amount", "Subtotal"),
     },
+    "fship": dict(ZIRON_SCHEMA["fship"]),
+    "shipping": dict(ZIRON_SCHEMA["shipping"]),
+}
+
+
+PROFILES: dict[str, dict] = {
     # Keyed "ziron" for continuity with existing data folders and tests; the
     # LABEL names the aggregator, because this dashboard serves several sellers
     # and the shape belongs to Fship, not to any one brand.
@@ -653,30 +698,53 @@ PROFILES: dict[str, dict] = {
                        "outcome from the courier export, then the fulfilment "
                        "export, then Order Status.",
     },
-    "icarry": {
-        "label": "iCarry / 3-file",
-        "schema": ICARRY_SCHEMA,
+    "shopify": {
+        "label": "Shopify + Fship / 4-file",
+        "schema": SHOPIFY_SCHEMA,
+        "blocked": BLOCKED_METRICS["shopify"],
+        "group_key": "zone",
+        "group_label": "Zone",
+        "tab_title": "Zone P&L",
+        "description": "Shopify orders export + the same two Fship exports + "
+                       "SKU costs. Shopify carries no campaign id of its "
+                       "own, so every order reads Organic — no UTM report "
+                       "slot is offered here.",
+    },
+    "shiprocket": {
+        "label": "Shiprocket / 3-file",
+        "schema": SHIPROCKET_SCHEMA,
         "blocked": BLOCKED_METRICS["ziron"],
         "group_key": "state",
         "group_label": "State",
         "tab_title": "State P&L",
-        "description": "Three files: Orders, iCarry export, SKU costs. The "
-                       "iCarry export carries status, state, SKU, order value "
-                       "and freight together, so there is no Freight slot.",
+        "description": "Three files: Orders, Shiprocket export, SKU costs. "
+                       "The Shiprocket export carries status, state, SKU, "
+                       "order value and freight together, so there is no "
+                       "Freight slot. One row per order-line rather than "
+                       "per order, so multi-SKU orders are collapsed "
+                       "rather than double-counted.",
     },
 }
 
 # Columns whose absence degrades a view but does not break the waterfall.
 #
 # Scoped per profile rather than shared, because the same (source, role) pair
-# means different things in each. Under sample, a fulfilment file with no
-# Order ID is a broken upload and must raise the red panel. Under ziron the
-# whole fulfilment file is optional geography, so its absence is routine and
-# costs only the State tab.
+# means different things in each. Under ziron the whole fulfilment file is
+# optional geography, so its absence is routine and costs only the State tab.
 OPTIONAL_ROLES: dict[str, set[tuple[str, str]]] = {
-    "sample": {
+    "shopify": {
         ("orders", "Order Date"),
+        ("orders", "Campaign ID"),      # Shopify has none; falls back to ORGANIC
+        ("shipping", "Zone_Name"),
+        ("fship", "Order ID"),
         ("fship", "State"),
+        ("fship", "City"),
+        ("fship", "SKU"),
+        ("fship", "Qty"),
+        ("fship", "TOV"),
+        ("fship", "Status"),
+        ("fship", "Pickup Date"),
+        ("shipping", "AWB_Assigned_Date"),
     },
     "ziron": {
         ("orders", "Order Date"),
@@ -691,11 +759,11 @@ OPTIONAL_ROLES: dict[str, set[tuple[str, str]]] = {
         ("fship", "Pickup Date"),
         ("shipping", "AWB_Assigned_Date"),
     },
-    # Under icarry the whole shipping slot is absent — freight lives in the
-    # fulfilment file — so nothing about it may raise the red panel. City, SKU
-    # and Qty are optional for the same reason they are under ziron: they cost
-    # a breakdown, not the waterfall.
-    "icarry": {
+    # Under shiprocket the whole shipping slot is absent — freight lives in
+    # the fulfilment file — so nothing about it may raise the red panel.
+    # City, SKU and Qty are optional for the same reason they are under
+    # ziron: they cost a breakdown, not the waterfall.
+    "shiprocket": {
         ("orders", "Order Date"),
         ("fship", "City"),
         ("fship", "SKU"),
@@ -795,6 +863,84 @@ def filter_brands(orders_df: pd.DataFrame | None,
     return orders_df[keep]
 
 
+# --- Shipping partner selection -----------------------------------------------
+# One Smartbiz "Shop" can split its shipments across several couriers — the
+# shape that surfaced the Shiprocket preset's real failure mode: a brand
+# filtered to one Shop still mixes orders Shiprocket actually carried with
+# orders Smartbiz never assigned a courier to at all. "Not in the fulfilment
+# file" then reads as Cancelled for both, which is wrong for the second group.
+# Scoping to a Shipping Partner, the same way Brand scopes to a Shop, fixes it
+# at the source instead of teaching the status chain a new exception — and
+# the fix is useful beyond Shiprocket, for any seller running two couriers.
+SHIPPING_PARTNER_ALIASES = ("Shipping Partner", "Shipping_Partner",
+                            "shipping partner", "ShippingPartner", "Courier",
+                            "Courier Partner", "Courier_Partner")
+
+# A blank cell means Smartbiz never recorded a courier for that order — a
+# fact worth its own bucket, named rather than silently dropped or silently
+# kept, the same reasoning ZONE_UNKNOWN and STATE_UNKNOWN already follow.
+SHIPPING_PARTNER_UNASSIGNED = "(unassigned)"
+
+
+def shipping_partner_column(orders_df: pd.DataFrame | None) -> str | None:
+    """The column holding the shipping partner, by header only — no positional guess."""
+    if orders_df is None or orders_df.empty:
+        return None
+    return _pick_column(orders_df, *SHIPPING_PARTNER_ALIASES)
+
+
+def shipping_partner_options(orders_df: pd.DataFrame | None) -> list[str]:
+    """
+    Distinct shipping partners, sorted, case variants collapsed, plus
+    SHIPPING_PARTNER_UNASSIGNED appended last when any row has no partner
+    recorded — a selectable option, not a silent inclusion or exclusion.
+    """
+    col = shipping_partner_column(orders_df)
+    if col is None:
+        return []
+    raw = orders_df[col].astype("string").str.strip()
+    values = raw.replace("", pd.NA).dropna()
+    has_blank = bool((raw.isna() | raw.eq("")).any())
+    if values.empty and not has_blank:
+        return []
+    counts = values.value_counts()
+    best: dict[str, str] = {}
+    for spelling in counts.index:                 # most frequent first
+        best.setdefault(str(spelling).casefold(), str(spelling))
+    options = sorted(best.values())
+    if has_blank:
+        options.append(SHIPPING_PARTNER_UNASSIGNED)
+    return options
+
+
+def filter_shipping_partner(orders_df: pd.DataFrame | None,
+                            selected: Iterable[str] | None) -> pd.DataFrame:
+    """
+    Keep only the selected shipping partners' orders.
+
+    An empty or None selection is 'all', so a seller who has never touched
+    this filter sees exactly what they did before it existed.
+    SHIPPING_PARTNER_UNASSIGNED in `selected` keeps rows with no partner
+    recorded — it is matched on blankness, never on the literal string.
+    """
+    if orders_df is None or orders_df.empty:
+        return pd.DataFrame() if orders_df is None else orders_df
+    selected = list(selected or [])
+    wanted = {str(s).strip().casefold() for s in selected
+             if str(s).strip() and s != SHIPPING_PARTNER_UNASSIGNED}
+    want_unassigned = SHIPPING_PARTNER_UNASSIGNED in selected
+    if not wanted and not want_unassigned:
+        return orders_df
+    col = shipping_partner_column(orders_df)
+    if col is None:
+        return orders_df
+    values = orders_df[col].astype("string").str.strip()
+    keep = values.str.casefold().isin(wanted).fillna(False)
+    if want_unassigned:
+        keep = keep | values.isna() | values.eq("")
+    return orders_df[keep]
+
+
 def _norm_columns(frame: pd.DataFrame | None) -> set[str]:
     """Column names with case, spaces, dashes, dots and underscores collapsed."""
     if frame is None or len(getattr(frame, "columns", [])) == 0:
@@ -804,25 +950,21 @@ def _norm_columns(frame: pd.DataFrame | None) -> set[str]:
 
 def detect_profile(frames: dict[str, pd.DataFrame]) -> str:
     """
-    Return 'sample' or 'ziron'. Decided on columns present, never on filenames.
+    Decided on columns present, never on filenames.
 
     Filenames are worthless here — the real ZIRON exports arrive named
-    `smartbiz_orders.csv` and `shipping_rate.csv`, the same names the sample
-    profile uses, while actually being XLSX archives of a different shape. Only
-    the headers tell the truth.
+    `smartbiz_orders.csv` and `shipping_rate.csv` while actually being XLSX
+    archives of a different shape. Only the headers tell the truth.
 
     ZIRON when the orders frame carries `Order ID(Text)`, or when it carries
     `Total Order Amount` and no usable fulfilment frame came with it.
 
-    ICARRY when the orders frame looks like ZIRON's but no freight file came
-    with it and the fulfilment frame carries a freight column of its own. That
-    is the shape of the difference: iCarry bills inside its fulfilment export,
-    so the shipping slot is empty and a charge column appears one file over.
+    SHIPROCKET when the fulfilment frame alone — there is no orders file to
+    look at — carries both `Master SKU` and `Freight Total Amount`.
 
-    Detection here is a convenience, not a contract. The iCarry layout was
-    specified to us by column LETTER, and letters say nothing about headers, so
-    a sheet whose freight column is named something unanticipated will read as
-    ziron. The sidebar override exists for exactly that case, and the chosen
+    Falls back to ZIRON — the most permissive remaining shape — when nothing
+    more specific matches. Detection here is a convenience, not a contract;
+    the sidebar override exists for whenever it guesses wrong, and the chosen
     profile is displayed rather than hidden.
     """
     orders = _norm_columns(frames.get("orders"))
@@ -832,26 +974,21 @@ def detect_profile(frames: dict[str, pd.DataFrame]) -> str:
     has_shipping = (shipping is not None and len(shipping) > 0
                     and len(shipping.columns) > 1)
 
-    ziron_orders = "orderid(text)" in orders or "totalorderamount" in orders
-    if ziron_orders and has_fship and not has_shipping:
+    # SHIPROCKET has no orders export of its own to detect from — the sheet
+    # goes in the fulfilment slot alone. Master SKU and Freight Total Amount
+    # together are the signal; no other aggregator's fulfilment file emits
+    # both headers.
+    if has_fship and not has_shipping:
         fcols = _norm_columns(fship)
-        freight_named = {
-            _SEPARATORS.sub("", str(a).lower())
-            for a in ICARRY_SCHEMA["fship"]["Freight"] if not str(a).startswith("@")
-        }
-        if fcols & freight_named:
-            return "icarry"
+        if {"mastersku", "freighttotalamount"} <= fcols:
+            return "shiprocket"
 
-    if "orderid(text)" in orders:
-        return "ziron"
-    if "totalorderamount" in orders and not has_fship:
-        return "ziron"
-    return "sample"
+    return "ziron"
 
 
 def profile_schema(profile: str) -> dict[str, dict[str, tuple]]:
     """The alias table for a profile — the single source of truth for its aliases."""
-    return PROFILES.get(profile, PROFILES["sample"])["schema"]
+    return PROFILES.get(profile, PROFILES["ziron"])["schema"]
 
 
 def blocked_metrics(profile: str) -> frozenset:
@@ -862,11 +999,11 @@ def blocked_metrics(profile: str) -> frozenset:
     actually computable from what was actually supplied, and records it in
     `.attrs["health"]["blocked"]`. This static map is only the starting point.
     """
-    return PROFILES.get(profile, PROFILES["sample"])["blocked"]
+    return PROFILES.get(profile, PROFILES["ziron"])["blocked"]
 
 
 def assess_cost_basis(lines: pd.DataFrame, cost_master: pd.DataFrame,
-                      profile: str = "sample") -> dict:
+                      profile: str = "ziron") -> dict:
     """
     Decide whether COGS can be computed honestly from what was supplied.
 
@@ -897,11 +1034,6 @@ def assess_cost_basis(lines: pd.DataFrame, cost_master: pd.DataFrame,
         "matched_refs": 0, "coverage": 0.0, "distinct_costs": 0,
         "uniform": False, "unpriced_refs": 0, "low_coverage": False,
     }
-    if profile == "sample":
-        # The sample set is costable by construction and its behaviour is
-        # pinned by the original acceptance tests. Left exactly as it was.
-        return out
-
     if lines is None or lines.empty:
         out.update(
             computable=False, code="B1",
@@ -943,7 +1075,7 @@ def assess_cost_basis(lines: pd.DataFrame, cost_master: pd.DataFrame,
 
 
 def diagnose_sources(
-    frames: dict[str, pd.DataFrame], profile: str = "sample"
+    frames: dict[str, pd.DataFrame], profile: str = "ziron"
 ) -> dict[str, dict]:
     """
     Report, per source, which required columns resolved and which are missing.
@@ -954,7 +1086,7 @@ def diagnose_sources(
     disagree about whether a column was found.
     """
     report: dict[str, dict] = {}
-    optional = OPTIONAL_ROLES.get(profile, OPTIONAL_ROLES["sample"])
+    optional = OPTIONAL_ROLES.get(profile, OPTIONAL_ROLES["ziron"])
     for source, roles in profile_schema(profile).items():
         frame = frames.get(source)
         if frame is None or frame.empty:
@@ -1042,10 +1174,21 @@ _SEPARATORS = re.compile(r"[-_.\s]+")
 
 
 def _clean_id(series: pd.Series) -> pd.Series:
-    """Trim an identifier and keep it a string. Never let pandas infer a number."""
+    """
+    Trim an identifier and keep it a string. Never let pandas infer a number.
+
+    Also strips a leading '#' — Shopify's own display-name convention
+    ("#38395"), which a Smartbiz-shaped export built from a Shopify order
+    book carries straight through. No other aggregator's id ever starts with
+    '#', so stripping it here, in the one primitive every id — order spine,
+    fulfilment, freight — passes through, costs nothing for anyone else and
+    is what lets a Shopify-sourced order join a Fship-style fulfilment file
+    that references the same order without the hash.
+    """
     return (
         series.astype("string")
         .str.strip()
+        .str.lstrip("#")
         .fillna("")
     )
 
@@ -1053,6 +1196,38 @@ def _clean_id(series: pd.Series) -> pd.Series:
 def _strip_cancel_suffix(series: pd.Series) -> pd.Series:
     """'SB104201-Cancel' -> 'SB104201'. Case-insensitive, also handles '_cancelled'."""
     return series.str.replace(_CANCEL_SUFFIX, "", regex=True).str.strip()
+
+
+_SLASH_DATE = re.compile(r"^\s*\d{1,2}/\d{1,2}/\d{4}\b")
+
+
+def _parse_order_date(series: pd.Series) -> pd.Series:
+    """
+    Parse an Order Date column whose format is not known in advance.
+
+    pandas' `dayfirst` flag is global, and forcing it on is unsafe: it
+    silently flips the already-unambiguous ISO dates every other profile's
+    orders export uses — "2026-07-02" becomes 7 February, not 2 July —
+    confirmed the hard way when forcing it broke three working acceptance
+    checks. So the format is detected per value instead. A Shopify-sourced
+    export writes "29/10/2026, 09:50:58" (day/month/year, genuinely
+    ambiguous for any day <=12); only that slash-separated shape gets
+    dayfirst=True. Everything else — ISO, Shopify's own "+0000" timestamps —
+    parses exactly as it always has.
+    """
+    text = series.astype("string")
+    slash_shaped = text.str.match(_SLASH_DATE).fillna(False)
+    # Each subset parsed with only its own values in scope, never the whole
+    # column — pandas warns ("dayfirst=False was specified") whenever a
+    # slash-shaped value reaches the default pass at all, even one this
+    # branching never uses the result of, and that warning is noise the
+    # caller has already resolved by routing format-correctly below.
+    default_parsed = pd.to_datetime(text.where(~slash_shaped), errors="coerce")
+    if not slash_shaped.any():
+        return default_parsed
+    dayfirst_parsed = pd.to_datetime(text.where(slash_shaped), errors="coerce",
+                                     dayfirst=True)
+    return default_parsed.mask(slash_shaped, dayfirst_parsed)
 
 
 def normalize_status(value: Any) -> str:
@@ -1115,7 +1290,21 @@ def _normalize_place(series: pd.Series) -> pd.Series:
 
 
 def _to_number(series: pd.Series) -> pd.Series:
-    """Currency/quantity text -> float. Unparseable becomes NaN, never a silent 0."""
+    """
+    Currency/quantity text -> float. Unparseable becomes NaN, never a silent 0.
+
+    Always plain float64, never a nullable Int64/Float64. pandas 3's
+    `pd.to_numeric` on a `string`-dtype input returns Int64 when every value
+    happens to be a whole number (no paise means no NaN to force a float) and
+    Float64 otherwise — two columns of money that should be the same dtype
+    then silently are not. The split is latent until two such columns meet in
+    one expression: `ful_tov.where(usable, tov)` raised "cannot safely cast
+    non-equivalent float64 to int64" the moment a geography export's
+    Total_Order_Value (all whole rupees) was compared against the orders
+    export's Total Order Amount (has paise) — a real crash on the real ZIRON
+    data, not a hypothetical one. The explicit cast forces one dtype always,
+    so no downstream arithmetic or `.where()` can ever meet this mismatch.
+    """
     if pd.api.types.is_numeric_dtype(series):
         return series.astype("float64")
     cleaned = (
@@ -1124,7 +1313,7 @@ def _to_number(series: pd.Series) -> pd.Series:
         .str.replace(r"^\((.*)\)$", r"-\1", regex=True)
         .str.replace("−", "-", regex=False)
     )
-    return pd.to_numeric(cleaned, errors="coerce")
+    return pd.to_numeric(cleaned, errors="coerce").astype("float64")
 
 
 def column_index(letter: str) -> int:
@@ -1191,8 +1380,8 @@ def _dedupe_cost_master(sku_cost_df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame({"sku": pd.Series(dtype="string"),
                              "cost_price": pd.Series(dtype="float64")})
 
-    sku_col = _pick_column(sku_cost_df, *SOURCE_SCHEMA["cost"]["SKU"])
-    cost_col = _pick_column(sku_cost_df, *SOURCE_SCHEMA["cost"]["Cost Price"])
+    sku_col = _pick_column(sku_cost_df, *COST_SCHEMA["SKU"])
+    cost_col = _pick_column(sku_cost_df, *COST_SCHEMA["Cost Price"])
     if sku_col is None or cost_col is None:
         return pd.DataFrame({"sku": pd.Series(dtype="string"),
                              "cost_price": pd.Series(dtype="float64")})
@@ -1320,13 +1509,151 @@ def _explode_lines(fship: pd.DataFrame) -> pd.DataFrame:
 # Stage 1-5 — the whole clean & merge
 # ---------------------------------------------------------------------------
 
+def _prepare_shiprocket_logistics(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Sum Shiprocket's four separate charge columns into one Freight column.
+
+    Freight Total Amount, COD Charges and the two WhatsApp tracking columns
+    are each billed separately; Logistic Spend is their sum. Computed once,
+    on the raw sheet, so the rest of the pipeline can read a single "Freight"
+    role exactly like every other profile — Shipping Charges is deliberately
+    left out, it is ₹0 on every row of the reference export.
+    """
+    df = df.copy()
+    total = pd.Series(0.0, index=df.index)
+    for name in ("Freight Total Amount", "COD Charges",
+                 "WhatsApp Tracking Charges", "WhatsApp Tracking Tax"):
+        col = _pick_column(df, name)
+        if col is not None:
+            total = total + _to_number(df[col]).fillna(0.0)
+    df["_shiprocket_logistics"] = total
+    return df
+
+
+def _shopify_orders(orders_df: pd.DataFrame,
+                    match_ids: set | None = None) -> tuple[pd.DataFrame, dict]:
+    """
+    Turn a raw Shopify orders export into one row per order, with a join key
+    that actually matches the fulfilment file.
+
+    Two problems, both fatal if ignored.
+
+    ONE ROW PER LINE ITEM. Shopify fills the order-level columns only on an
+    order's first row; every continuation row has a blank Name, blank Total,
+    blank Created at. Read as-is, a 5,000-line export looks like a few hundred
+    real orders and several thousand empty ones. The id is forward-filled and
+    the rows collapsed, taking each column's first non-null value.
+
+    TWO IDENTIFIERS. "Name" is #25239, "Id" is 6936076452024, and which of them
+    reached Fship depends on how the seller's integration was set up. Guessing
+    produces a book where nothing joins and every order reads Cancelled — the
+    loudest possible wrong answer, but still a wrong answer. So when the
+    fulfilment file's ids are available, BOTH are scored against them and the
+    better one wins. With no ids to score against, Name wins by default, being
+    what a merchant usually sends a courier.
+
+    Returns (frame, report). The report names the column chosen and how many
+    ids each candidate matched, so the sidebar can show the decision.
+    """
+    report = {"join_column": None, "join_matches": {}, "line_item_rows": 0}
+    if orders_df is None or orders_df.empty:
+        return orders_df, report
+
+    out = orders_df.copy()
+    name_col = _pick_column(out, "Name", "Order name", "order_name")
+    id_col = _pick_column(out, "Id", "ID", "order_id_shopify")
+    if name_col is None and id_col is None:
+        return out, report
+
+    anchor = name_col or id_col
+    filled = out[anchor].astype("string").str.strip().replace("", pd.NA).ffill()
+    report["line_item_rows"] = int(len(out) - filled.nunique())
+    out["_shopify_anchor"] = filled
+    out = out[out["_shopify_anchor"].notna()]
+    # first() takes the first NON-NULL per column, which is exactly the
+    # order-level value Shopify wrote on the order's opening row.
+    out = out.groupby("_shopify_anchor", sort=False, as_index=False).first()
+
+    def _candidate(col):
+        if col is None:
+            return None
+        # "#25239" -> "25239". Fship stores digits; the hash is Shopify's own
+        # display convention and never survives an integration.
+        return (out[col].astype("string").str.strip()
+                .str.lstrip("#").str.strip())
+
+    cands = {c: _candidate(c) for c in (name_col, id_col) if c is not None}
+    scores = {}
+    for col, values in cands.items():
+        scores[col] = (int(values.isin(match_ids).sum()) if match_ids
+                       else -1)
+    report["join_matches"] = dict(scores)
+
+    if match_ids and max(scores.values()) > 0:
+        chosen = max(scores, key=lambda c: scores[c])
+    else:
+        chosen = name_col or id_col
+    report["join_column"] = chosen
+    out["Order ID(Text)"] = cands[chosen]
+    return out.drop(columns=["_shopify_anchor"]), report
+
+
+def _shopify_campaigns(campaign_df: pd.DataFrame) -> dict:
+    """
+    Shopify's "Total sales by UTM campaign name" report -> {order id: campaign}.
+
+    The report is one row per (order, campaign that touched it). An order
+    influenced by three campaigns gets three rows, and exactly one of them
+    carries `Orders (last click) = 1` — Shopify has already done the
+    attribution, so there is no tie to break here. On the real export all 5,094
+    orders had exactly one winner and none had zero.
+
+    Both identifiers are mapped, the numeric Order ID and the #-stripped Order
+    name, because whichever one _shopify_orders picked as the join key has to
+    find its campaign here.
+    """
+    out: dict[str, str] = {}
+    if campaign_df is None or campaign_df.empty:
+        return out
+    camp = _pick_column(campaign_df, "UTM campaign name", "utm_campaign",
+                        "Campaign ID", "Campaign")
+    oid = _pick_column(campaign_df, "Order ID", "order_id")
+    oname = _pick_column(campaign_df, "Order name", "order_name", "Name")
+    won = _pick_column(campaign_df, "Orders (last click)", "Orders")
+    if camp is None or (oid is None and oname is None):
+        return out
+
+    df = campaign_df.copy()
+    if won is not None:
+        winners = _to_number(df[won]).fillna(0) > 0
+        # A report with no winning row at all is more likely a different export
+        # than a book of zero orders, so fall back to every row rather than
+        # returning nothing.
+        if winners.any():
+            df = df[winners]
+    values = df[camp].astype("string").str.strip()
+    df = df[values.notna() & values.ne("") & values.str.lower().ne("nan")]
+    if df.empty:
+        return out
+    values = _normalize_campaign(df[camp])
+    for col in (oid, oname):
+        if col is None:
+            continue
+        keys = (df[col].astype("string").str.strip().str.lstrip("#").str.strip())
+        for k, v in zip(keys, values):
+            if k and str(k).lower() != "nan":
+                out[str(k)] = v
+    return out
+
+
 def clean_and_merge(
     orders_df: pd.DataFrame,
     fship_df: pd.DataFrame,
     sku_cost_df: pd.DataFrame,
     shipping_df: pd.DataFrame,
-    profile: str = "sample",
+    profile: str = "ziron",
     shipping_scope: str | None = None,
+    campaign_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
     Collapse the operational files into one row per order.
@@ -1335,15 +1662,11 @@ def clean_and_merge(
         order_id, order_date, campaign_id, payment_mode, status,
         tov, gmv, cogs, freight, city, state, zone, units, cm1, cm2
 
-    `profile` selects which shape the inputs are in:
-
-        sample  four files. Status, order value, products and geography all
-                come from the fulfilment export.
-        ziron   three files. Order value comes from the orders export, delivery
-                outcome from the shipping export (falling back to Order Status
-                where the courier has no record), and there is no product
-                identifier and no geography at all. COGS and CM1 come back as
-                NaN because they cannot be computed — see BLOCKED_METRICS.
+    `profile` selects which shape the inputs are in — ziron (Fship, three
+    files: order value from the orders export, delivery outcome from the
+    shipping export falling back to Order Status, no product identifier or
+    geography of its own, so COGS and CM1 come back as NaN — see
+    BLOCKED_METRICS), shopify, or shiprocket. See PROFILES for the full set.
 
     Delivered-only revenue rules from spec §4.4 are applied here, so `gmv` is
     already zero for anything that did not deliver, while `freight` survives
@@ -1355,16 +1678,19 @@ def clean_and_merge(
     fship_df = pd.DataFrame() if fship_df is None else fship_df.copy()
     shipping_df = pd.DataFrame() if shipping_df is None else shipping_df.copy()
 
-    profile = profile if profile in PROFILES else "sample"
+    profile = profile if profile in PROFILES else "ziron"
     schema = profile_schema(profile)
-    # icarry runs the whole ziron pipeline — orders spine, courier-then-
-    # fulfilment-then-workflow status chain, blocked-cost handling, State tab.
-    # The one structural difference is where freight and order value come from,
-    # and that is handled at the two points marked `icarry` below rather than by
-    # forking the function. Two nearly-identical pipelines is how the profiles
-    # start disagreeing about what a Cancelled order costs.
-    icarry = profile == "icarry"
-    ziron = profile in ("ziron", "icarry")
+    # shiprocket runs the whole ziron pipeline — orders spine, courier-then-
+    # fulfilment-then-workflow status chain, blocked-cost handling, State
+    # tab. Its one structural difference is that one sheet carries fulfilment
+    # AND freight together (no separate shipping file), handled at the
+    # points marked `single_sheet` below rather than by forking the function.
+    shiprocket = profile == "shiprocket"
+    single_sheet = shiprocket
+    shopify = profile == "shopify"
+    # Shopify differs only in where the ORDERS come from; the fulfilment and
+    # courier handling, the status chain and the value rules are Fship's.
+    ziron = profile in ("ziron", "shopify", "shiprocket")
     # `blocked` is decided further down, once the cost data has been seen —
     # see assess_cost_basis. A blocked metric is a statement about the data
     # supplied, not a fixed property of the profile.
@@ -1390,14 +1716,48 @@ def clean_and_merge(
         fship_ignored = not fship_df.empty
         fship_df = pd.DataFrame()
 
+    # Shiprocket bills freight, COD and WhatsApp tracking as four separate
+    # columns; Logistic Spend is their sum. Computed once here so the single
+    # "Freight" role the single_sheet pipeline reads can point at one column,
+    # exactly like every other profile's Freight role.
+    if shiprocket and not geo_df.empty:
+        geo_df = _prepare_shiprocket_logistics(geo_df)
+
+    # Normally a Smartbiz export fills the "orders" slot, exactly as it does
+    # under Fship and iCarry. A seller with no Smartbiz export of their own
+    # still works: when the slot arrives empty, the Shiprocket sheet is read
+    # twice — once below as the fulfilment/freight source (via geo_df), and
+    # here as a fallback orders spine, since it is the only file there is.
+    if shiprocket and orders_df.empty and not geo_df.empty:
+        orders_df = geo_df.copy()
+
     # ---- orders spine -----------------------------------------------------
     # Aliases come from the profile's schema so the diagnostics panel and the
     # pipeline can never disagree about whether a column was found.
     o_roles = schema["orders"]
+    shopify_report: dict = {}
+    if shopify:
+        # Scored against the fulfilment file's own ids, so the join key is
+        # chosen by evidence rather than by assumption. Done before any role is
+        # read, because it is what creates the "Order ID(Text)" column the
+        # Order ID role points at.
+        # geo_df, not fship_df: a few lines above, the ziron branch moved the
+        # fulfilment frame into geo_df and emptied fship_df. Reading the wrong
+        # one scores every candidate zero, silently falls back to Name, and
+        # produces a book where nothing joins.
+        _f_ids = set()
+        _ful = geo_df if (geo_df is not None and not geo_df.empty) else fship_df
+        if _ful is not None and not _ful.empty and "fship" in schema:
+            _fc = _pick_column(_ful, *schema["fship"]["Order ID"])
+            if _fc is not None:
+                _f_ids = set(_ful[_fc].astype("string").str.strip()
+                             .dropna().tolist())
+        orders_df, shopify_report = _shopify_orders(orders_df, _f_ids)
     o_id = _pick_column(orders_df, *o_roles["Order ID"])
     o_date = _pick_column(orders_df, *o_roles["Order Date"])
     o_camp = _pick_column(orders_df, *o_roles["Campaign ID"])
-    o_pay = _pick_column(orders_df, "Payment Mode", "PaymentMode", "payment_mode")
+    o_pay = _pick_column(orders_df, "Payment Mode", "PaymentMode", "payment_mode",
+                         "Payment Method")
     o_status = (_pick_column(orders_df, *o_roles["Order Status"])
                 if "Order Status" in o_roles else None)
     o_tov = (_pick_column(orders_df, *o_roles["Total Order Amount"])
@@ -1418,7 +1778,7 @@ def clean_and_merge(
     else:
         spine = {
             "order_id": _clean_id(orders_df[o_id]),
-            "order_date": pd.to_datetime(orders_df[o_date], errors="coerce")
+            "order_date": _parse_order_date(orders_df[o_date])
             if o_date else pd.NaT,
             "campaign_id": _normalize_campaign(orders_df[o_camp])
             if o_camp else ORGANIC,
@@ -1472,38 +1832,20 @@ def clean_and_merge(
         return repaired
 
     # ---- fship: status, value, geography ----------------------------------
-    f_id = _pick_column(fship_df, *SOURCE_SCHEMA["fship"]["Order ID"])
-    f_sku = _pick_column(fship_df, *SOURCE_SCHEMA["fship"]["SKU"])
-    f_qty = _pick_column(fship_df, *SOURCE_SCHEMA["fship"]["Qty"])
-    f_status = _pick_column(fship_df, *SOURCE_SCHEMA["fship"]["Status"])
-    f_tov = _pick_column(fship_df, *SOURCE_SCHEMA["fship"]["Total_Order_Value"])
-    f_city = _pick_column(fship_df, "City", "city", "Ship City")
-    f_state = _pick_column(fship_df, *SOURCE_SCHEMA["fship"]["State"])
-
-    if f_id is None or fship_df.empty:
-        fship = pd.DataFrame({
-            "order_id": pd.Series(dtype="string"),
-            "_raw_sku": pd.Series(dtype="string"),
-            "_raw_qty": pd.Series(dtype="string"),
-            "status": pd.Series(dtype="string"),
-            "tov": pd.Series(dtype="float64"),
-            "city": pd.Series(dtype="string"),
-            "state": pd.Series(dtype="string"),
-        })
-    else:
-        fship = pd.DataFrame({
-            "order_id": _join_id(fship_df[f_id]),
-            "_raw_sku": fship_df[f_sku].astype("string") if f_sku else pd.NA,
-            "_raw_qty": fship_df[f_qty].astype("string") if f_qty else pd.NA,
-            "status": (fship_df[f_status].map(normalize_status)
-                       if f_status else STATUS_PENDING),
-            "tov": _to_number(fship_df[f_tov]).fillna(0.0) if f_tov else 0.0,
-            "city": (fship_df[f_city].astype("string").str.strip()
-                     if f_city else pd.NA),
-            "state": (fship_df[f_state].astype("string").str.strip()
-                      if f_state else pd.NA),
-        })
-        fship = fship[fship["order_id"] != ""]
+    # Every surviving profile (ziron, shopify, shiprocket) sets `ziron = True`
+    # above and already emptied `fship_df` into `geo_df` before this point, so
+    # this slot is always empty — status/geography/SKU come from `geo_df`
+    # instead (see "explode lines" and "geography" further down). Kept as an
+    # always-empty placeholder so the merge chain downstream is unchanged.
+    fship = pd.DataFrame({
+        "order_id": pd.Series(dtype="string"),
+        "_raw_sku": pd.Series(dtype="string"),
+        "_raw_qty": pd.Series(dtype="string"),
+        "status": pd.Series(dtype="string"),
+        "tov": pd.Series(dtype="float64"),
+        "city": pd.Series(dtype="string"),
+        "state": pd.Series(dtype="string"),
+    })
 
     # ---- explode lines and cost them --------------------------------------
     # Under ziron the SKU/Qty columns come from the fulfilment export when it
@@ -1579,14 +1921,14 @@ def clean_and_merge(
         )
 
     # ---- freight ----------------------------------------------------------
-    # Under icarry there is no shipping slot at all: the aggregator bills in the
-    # same sheet it reports fulfilment in, so the freight frame IS the fulfilment
-    # frame and the schema's shipping roles do not exist. Everything downstream
-    # of this block is identical either way.
+    # Under icarry and shiprocket there is no shipping slot at all: the
+    # aggregator bills in the same sheet it reports fulfilment in, so the
+    # freight frame IS the fulfilment frame and the schema's shipping roles do
+    # not exist. Everything downstream of this block is identical either way.
     s_roles = schema.get("shipping", {})
-    freight_df = geo_df if icarry else shipping_df
+    freight_df = geo_df if single_sheet else shipping_df
     freight_rejected = ""
-    if icarry:
+    if single_sheet:
         f_roles = schema["fship"]
         s_id = _pick_column(freight_df, *f_roles["Order ID"])
         s_amt = (_pick_column(freight_df, *f_roles["Freight"])
@@ -1653,7 +1995,7 @@ def clean_and_merge(
         # one charge exported twice.
         s_awb = (_pick_column(freight_df, "AWB_No", "AWB No", "AWB", "awb_no",
                               "Tracking Number", "Waybill")
-                 if not icarry else None)
+                 if not single_sheet else None)
         freight = pd.DataFrame({
             "order_id": _join_id(freight_df[s_id]),
             "freight": _to_number(freight_df[s_amt]).fillna(0.0),
@@ -1677,11 +2019,13 @@ def clean_and_merge(
         # charges. Three orders in the reference export are like that, with
         # different AWBs and different amounts.
         #
-        # icarry takes the MAX instead, because its file is one row per order
-        # and the charge on it is the order's whole freight. Summing a repeated
-        # row there would silently double that order's logistics cost.
+        # icarry and shiprocket take the MAX instead, because each file is one
+        # row per order (shiprocket: one row per order-LINE, but the charge
+        # columns are order-level values repeated on every line) and the
+        # charge is the order's whole freight. Summing a repeated row there
+        # would silently double that order's logistics cost.
         per_order_freight = freight.groupby("order_id", as_index=False).agg(
-            freight=("freight", "max" if icarry else "sum")
+            freight=("freight", "max" if single_sheet else "sum")
         )
 
     # ---- ziron: delivery outcome and billing zone from the courier ---------
@@ -1695,7 +2039,7 @@ def clean_and_merge(
     # rather than guarded on shipping_df being empty.
     s_awb_date = (_pick_column(shipping_df, *s_roles["AWB_Assigned_Date"])
                   if "AWB_Assigned_Date" in s_roles else None)
-    courier_id = None if icarry else s_id
+    courier_id = None if single_sheet else s_id
 
     if ziron and courier_id is not None and not shipping_df.empty:
         s_id = courier_id
@@ -2097,6 +2441,17 @@ def clean_and_merge(
     df["city"] = df["city"].fillna("Unknown")
     df["state"] = df["state"].fillna(STATE_UNKNOWN if ziron else "Unknown")
     df["zone"] = df["zone"].fillna(ZONE_UNKNOWN)
+    # Shopify's campaign ids arrive in their own file, so they are applied here
+    # rather than read off the orders export. An order the report does not cover
+    # keeps whatever it had, which is Organic — the report only ever ADDS
+    # attribution, it never takes any away.
+    shopify_campaigns_applied = 0
+    if shopify and campaign_df is not None and not campaign_df.empty:
+        _map = _shopify_campaigns(campaign_df)
+        if _map:
+            _hit = df["order_id"].astype("string").map(_map)
+            shopify_campaigns_applied = int(_hit.notna().sum())
+            df["campaign_id"] = _hit.where(_hit.notna(), df["campaign_id"])
     df["campaign_id"] = df["campaign_id"].fillna(ORGANIC)
 
     # ---- spec §4.4 money math --------------------------------------------
@@ -2186,10 +2541,15 @@ def clean_and_merge(
         "positional_roles": sorted(set(positional_roles)),
         "tov_from_fulfilment": tov_from_fulfilment,
         "tov_disagreements": tov_disagreements,
+        # Shopify diagnostics. Zero and harmless under every other profile.
+        "shopify_join_column": shopify_report.get("join_column"),
+        "shopify_join_matches": shopify_report.get("join_matches", {}),
+        "shopify_line_item_rows": shopify_report.get("line_item_rows", 0),
+        "shopify_campaigns_applied": shopify_campaigns_applied,
         # Signed: how much the fulfilment file's own value adds to (or takes
         # off) the orders export, across the orders where the two disagree.
         "tov_delta": tov_delta,
-        "freight_from_fulfilment": bool(icarry),
+        "freight_from_fulfilment": bool(single_sheet),
         "freight_rejected": freight_rejected,
         # Excel damage: how many joins were rescued, and how many order ids in
         # the SPINE are themselves mangled and therefore unrescuable.
@@ -2510,8 +2870,40 @@ def attach_meta_spend(order_df: pd.DataFrame, meta_df: pd.DataFrame | None) -> p
         on="campaign_id", how="left",
     )
 
-    # Organic never carries spend, whatever the sheet says (spec §4.6).
+    # ---- fallback: the order carries a campaign NAME, not an id ----------
+    # Some Shopify-sourced exports populate the Campaign ID field with a
+    # human-readable campaign name instead of Meta's numeric id — the id
+    # merge above then matches nothing for that order, even though Meta's
+    # own campaign_name for the very same campaign is sitting right there.
+    # Tried only for rows the id merge missed, and matched case-insensitively
+    # and trimmed, since a name is typed/exported with far less discipline
+    # than an id. The order's campaign_id is rewritten to Meta's canonical
+    # id on a hit, so it groups with every other order of that campaign on
+    # the Campaign tab rather than forming its own stray row — the same
+    # rewrite-then-regroup the Excel-id repair above already does.
     organic = df["campaign_id"].eq(ORGANIC)
+    unmatched_by_id = df["campaign_spend"].isna() & ~organic
+    campaigns_matched_by_name = 0
+    if unmatched_by_id.any():
+        by_name = (
+            meta[["campaign_id", "campaign_name", "campaign_spend"]]
+            .assign(_name_key=meta["campaign_name"].str.strip().str.casefold())
+            .query("_name_key != ''")
+            .drop_duplicates(subset="_name_key", keep="first")
+            .set_index("_name_key")
+        )
+        candidate_key = (df.loc[unmatched_by_id, "campaign_id"]
+                         .astype("string").str.strip().str.casefold())
+        hit = candidate_key.isin(by_name.index)
+        matched_idx = candidate_key[hit].index
+        if len(matched_idx):
+            resolved = by_name.loc[candidate_key[hit].to_numpy()]
+            df.loc[matched_idx, "campaign_id"] = resolved["campaign_id"].to_numpy()
+            df.loc[matched_idx, "campaign_name"] = resolved["campaign_name"].to_numpy()
+            df.loc[matched_idx, "campaign_spend"] = resolved["campaign_spend"].to_numpy()
+            campaigns_matched_by_name = len(matched_idx)
+
+    # Organic never carries spend, whatever the sheet says (spec §4.6).
     df["campaign_spend"] = df["campaign_spend"].fillna(0.0)
     df.loc[organic, "campaign_spend"] = 0.0
     df["campaign_name"] = df["campaign_name"].fillna(df["campaign_id"])
@@ -2536,10 +2928,13 @@ def attach_meta_spend(order_df: pd.DataFrame, meta_df: pd.DataFrame | None) -> p
     # writing it earlier put it on a frame the merge then discarded, so the
     # banner never fired on a page where 200+ orders had been repaired.
     df.attrs = dict(order_df.attrs)
-    if campaigns_repaired:
+    if campaigns_repaired or campaigns_matched_by_name:
         health = dict(df.attrs.get("health") or {})
-        health["campaigns_repaired"] = campaigns_repaired
-        health["campaigns_repaired_ids"] = repaired_ids
+        if campaigns_repaired:
+            health["campaigns_repaired"] = campaigns_repaired
+            health["campaigns_repaired_ids"] = repaired_ids
+        if campaigns_matched_by_name:
+            health["campaigns_matched_by_name"] = campaigns_matched_by_name
         df.attrs["health"] = health
     return df
 
@@ -2762,7 +3157,7 @@ def _append_grand_total(
     return pd.concat([table, pd.DataFrame([total])], ignore_index=True)
 
 
-def campaign_pnl(order_df: pd.DataFrame, profile: str = "sample",
+def campaign_pnl(order_df: pd.DataFrame, profile: str = "ziron",
                  blocked: frozenset | None = None) -> pd.DataFrame:
     """Campaign P&L — spec §4.7 column order, sorted by Profit desc, total appended."""
     df = order_df.copy()
@@ -2865,7 +3260,7 @@ def _state_view(table: pd.DataFrame) -> pd.DataFrame:
     return view
 
 
-def state_pnl(order_df: pd.DataFrame, profile: str = "sample",
+def state_pnl(order_df: pd.DataFrame, profile: str = "ziron",
               region_spend: dict[str, float] | None = None,
               blocked: frozenset | None = None) -> pd.DataFrame:
     """
@@ -2978,7 +3373,7 @@ def zone_pnl(order_df: pd.DataFrame, profile: str = "ziron",
 PERIOD_UNDATED = "No order date"
 
 
-def period_pnl(order_df: pd.DataFrame, profile: str = "sample",
+def period_pnl(order_df: pd.DataFrame, profile: str = "ziron",
                period: str = "month",
                blocked: frozenset | None = None) -> pd.DataFrame:
     """
@@ -3167,7 +3562,7 @@ def group_tab(profile: str, order_df: pd.DataFrame) -> tuple[str, str, str]:
     return "zone", "Zone", "Zone P&L"
 
 
-def group_pnl(order_df: pd.DataFrame, profile: str = "sample",
+def group_pnl(order_df: pd.DataFrame, profile: str = "ziron",
               key: str | None = None,
               region_spend: dict[str, float] | None = None,
               blocked: frozenset | None = None) -> pd.DataFrame:
@@ -3187,7 +3582,7 @@ def group_pnl(order_df: pd.DataFrame, profile: str = "sample",
     return state_pnl(order_df, profile, region_spend, blocked)
 
 
-def build_totals(order_df: pd.DataFrame, profile: str = "sample",
+def build_totals(order_df: pd.DataFrame, profile: str = "ziron",
                  blocked: frozenset | None = None) -> dict:
     """Headline KPIs for the metric strip."""
     blocked = _blocked_for(order_df, profile, blocked)
@@ -3792,3 +4187,257 @@ def demo_meta_campaigns() -> pd.DataFrame:
         {"campaign_id": "23856120938410239", "campaign_name": "Retargeting | Cart Abandon 3D",    "campaign_spend": 18_650.0},
         {"campaign_id": "23856120938410240", "campaign_name": "Brand | Video Views",              "campaign_spend": 21_600.0},
     ])
+
+
+# ---------------------------------------------------------------------------
+# Shopify Admin API — live alternative to uploading an orders export
+# ---------------------------------------------------------------------------
+#
+# _shopify_orders() (above, next to _shopify_campaigns) already knows how to
+# turn a Shopify orders export into the pipeline's "orders" role — one row per
+# order, "Order ID(Text)" chosen and scored against the fulfilment file. That
+# function does not care whether its input came from a CSV a human downloaded
+# or an API response assembled just now; it only cares about column names.
+#
+# So fetch_shopify_orders() below does not reimplement any of that. It builds
+# a DataFrame with the same column names Shopify's own "Export orders" CSV
+# uses (Name, Id, Created at, Financial Status, Fulfillment Status, Total —
+# every one a recognised alias in SHOPIFY_SCHEMA["orders"]) and hands it to
+# the SAME slot an upload would fill. Everything downstream is unchanged.
+
+SHOPIFY_DOMAIN_KEY = "SHOPIFY_STORE_DOMAIN"
+SHOPIFY_TOKEN_KEY = "SHOPIFY_ACCESS_TOKEN"
+
+# Shopify ships a new API version every quarter and keeps each one working for
+# about a year after release, so this needs bumping occasionally — it will not
+# silently rot, Shopify returns a clear "unsupported version" error once one
+# expires.
+SHOPIFY_API_VERSION = "2025-10"
+
+
+def load_shopify_credentials(base_dir: Any = None) -> dict:
+    """
+    Find the Shopify store domain and Admin API access token.
+
+    Same file, same three-stop resolution order as load_credentials() — see
+    that function's docstring for why (.env, then secrets.toml, then the
+    process environment). Kept as its own function rather than folded into
+    load_credentials() because the two integrations are unrelated: a
+    dashboard can have a Meta token, a Shopify token, both or neither, and
+    merging their lookups would make "found" ambiguous about which one it
+    means.
+
+    Returns {"token", "domain", "source", "domain_source", "has_token",
+             "has_domain", "found"}. Unlike Meta's ad account id, the domain
+    is not optional here — an API call needs an address to send it to — so
+    `found` means both are present, not just the token.
+    """
+    import os
+    from pathlib import Path
+
+    root = Path(base_dir) if base_dir else Path(__file__).resolve().parent
+    token = domain = ""
+    source = domain_source = ""
+
+    def _take(values: dict[str, str], label: str) -> None:
+        nonlocal token, domain, source, domain_source
+        if not token and values.get(SHOPIFY_TOKEN_KEY):
+            token, source = values[SHOPIFY_TOKEN_KEY], label
+        if not domain and values.get(SHOPIFY_DOMAIN_KEY):
+            domain, domain_source = values[SHOPIFY_DOMAIN_KEY], label
+
+    env_path = root / ENV_FILENAME
+    if env_path.exists():
+        try:
+            _take(_parse_env_file(env_path.read_text(encoding="utf-8",
+                                                     errors="replace")), ENV_FILENAME)
+        except OSError:
+            pass
+
+    secrets_path = root / ".streamlit" / "secrets.toml"
+    if secrets_path.exists():
+        try:
+            _take(_parse_env_file(secrets_path.read_text(encoding="utf-8",
+                                                         errors="replace")),
+                  ".streamlit/secrets.toml")
+        except OSError:
+            pass
+
+    _take({k: os.environ.get(k, "") for k in (SHOPIFY_TOKEN_KEY, SHOPIFY_DOMAIN_KEY)},
+          "environment")
+
+    token = str(token).strip()
+    # Forgiving of a domain pasted straight from the browser address bar.
+    domain = (str(domain).strip().removeprefix("https://").removeprefix("http://")
+             .rstrip("/"))
+    return {
+        "token": token,
+        "domain": domain,
+        "source": source,
+        "domain_source": domain_source,
+        "has_token": bool(token),
+        "has_domain": bool(domain),
+        "found": bool(token) and bool(domain),
+    }
+
+
+def _shopify_graphql(domain: str, token: str, query: str, variables: dict,
+                     timeout: int = 30) -> tuple[dict | None, str]:
+    """One GraphQL request to the Admin API. Returns (data, error); never raises."""
+    url = f"https://{domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
+    headers = {"X-Shopify-Access-Token": token, "Content-Type": "application/json"}
+    try:
+        response = requests.post(
+            url, json={"query": query, "variables": variables},
+            headers=headers, timeout=timeout,
+        )
+    except requests.exceptions.Timeout:
+        return None, f"Shopify did not respond within {timeout}s"
+    except requests.exceptions.RequestException as exc:
+        return None, f"network error: {exc}"
+
+    if response.status_code == 401:
+        return None, "access token is invalid or was revoked"
+    if response.status_code == 403:
+        return None, ("token lacks permission for this request — check the "
+                      "app's Admin API scopes include read_orders")
+    if response.status_code == 404:
+        return None, (f"store not found at {domain} — check the domain "
+                      "(it should end .myshopify.com)")
+    if response.status_code == 429:
+        return None, "Shopify rate limit reached — wait a moment and retry"
+    if response.status_code != 200:
+        return None, f"HTTP {response.status_code}: {response.text[:160]}"
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, "Shopify returned a response that was not valid JSON"
+
+    if payload.get("errors"):
+        messages = "; ".join(str(e.get("message", e)) for e in payload["errors"][:3])
+        return None, f"GraphQL error: {messages[:200]}"
+    return payload.get("data"), ""
+
+
+def _shopify_orders_query(since: Any, until: Any) -> str:
+    """
+    Shopify's own search syntax for the orders `query` argument, e.g.
+    "created_at:>='2026-01-01' AND created_at:<='2026-01-31'". Either end may
+    be omitted; both missing returns "" (no filter — every order the token
+    can see).
+    """
+    parts = []
+    if since:
+        parts.append(f"created_at:>='{since}'")
+    if until:
+        parts.append(f"created_at:<='{until}'")
+    return " AND ".join(parts)
+
+
+def fetch_shopify_orders(
+    domain: str,
+    token: str,
+    since: Any = None,
+    until: Any = None,
+    timeout: int = 30,
+    max_pages: int = 100,
+    page_size: int = 100,
+) -> pd.DataFrame | None:
+    """
+    Orders straight from the Shopify Admin API, shaped like the CSV a human
+    gets from Orders -> Export, so _shopify_orders() can take it completely
+    unchanged, exactly as if it had been uploaded.
+
+    Returns columns Name, Id, Created at, Financial Status, Fulfillment
+    Status, Total — every one a recognised alias in SHOPIFY_SCHEMA["orders"].
+    Deliberately nothing else: no customer name, email, phone or address.
+    Those fields exist on the API too, but requesting them drags in Shopify's
+    "protected customer data" approval step for the custom app, which most
+    sellers never need for a P&L. Everything this pipeline actually uses
+    lives outside that boundary.
+
+    Returns None when not attempted — no token or no domain, the caller's job
+    to check first, same contract as fetch_meta_campaigns. Returns an empty
+    frame carrying `.attrs["error"]` when the call was attempted and failed.
+    Never raises: an API outage should leave the Orders slot on its bundled
+    sample, not take the dashboard down.
+
+    One row per order already — the API has no line-item-per-row quirk to
+    undo, unlike the CSV export _shopify_orders() was written to tolerate.
+    Feeding it already-collapsed rows is a no-op for that function, not a
+    special case it needs to know about.
+
+    A custom app's token sees only the last 60 days of orders unless the app
+    also has the `read_all_orders` scope — Shopify's restriction, not this
+    function's; a `since` older than that will just come back with fewer rows
+    than expected rather than an error.
+    """
+    if not token or not str(token).strip():
+        return None
+    if not domain or not str(domain).strip():
+        return None
+
+    query = """
+    query Orders($first: Int!, $after: String, $query: String) {
+      orders(first: $first, after: $after, query: $query, sortKey: CREATED_AT) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          name
+          legacyResourceId
+          createdAt
+          displayFinancialStatus
+          displayFulfillmentStatus
+          currentTotalPriceSet { shopMoney { amount } }
+        }
+      }
+    }
+    """
+    search = _shopify_orders_query(since, until)
+    rows: list[dict] = []
+    after = None
+    for _ in range(max_pages):
+        data, error = _shopify_graphql(
+            domain, token, query,
+            {"first": page_size, "after": after, "query": search or None},
+            timeout=timeout,
+        )
+        if error:
+            return _shopify_error(error)
+        conn = (data or {}).get("orders") or {}
+        for node in conn.get("nodes", []):
+            money = (node.get("currentTotalPriceSet") or {}).get("shopMoney") or {}
+            rows.append({
+                "Name": node.get("name", "") or "",
+                "Id": str(node.get("legacyResourceId", "") or ""),
+                "Created at": node.get("createdAt", "") or "",
+                "Financial Status": node.get("displayFinancialStatus", "") or "",
+                "Fulfillment Status": node.get("displayFulfillmentStatus", "") or "",
+                "Total": money.get("amount", "") or "",
+            })
+        page_info = conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        after = page_info.get("endCursor")
+    else:
+        # Ran out of pages rather than reaching the end — see _graph_insights
+        # for why that is reported rather than returned as if it were whole.
+        return _shopify_error(
+            f"stopped after {max_pages} pages — narrow the date range, the "
+            "result set is unexpectedly large"
+        )
+
+    if not rows:
+        return _shopify_error(
+            "Shopify returned no orders for this date range" if search
+            else "Shopify returned no orders"
+        )
+    return pd.DataFrame(rows)
+
+
+def _shopify_error(message: str) -> pd.DataFrame:
+    """An empty frame carrying the reason, so the UI can explain the failure."""
+    frame = pd.DataFrame(columns=["Name", "Id", "Created at", "Financial Status",
+                                  "Fulfillment Status", "Total"])
+    frame.attrs["error"] = message
+    return frame

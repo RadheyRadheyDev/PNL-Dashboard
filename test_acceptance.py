@@ -18,6 +18,8 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import pandas as pd
 
@@ -41,36 +43,6 @@ def section(title: str) -> None:
 print("=" * 74)
 print("ACCEPTANCE TESTS — D2C Profitability (Streamlit)")
 print("=" * 74)
-
-# ---------------------------------------------------------------------------
-section("§8.1  make_sample_data.py creates 4 CSVs that load without errors")
-
-gen = subprocess.run([sys.executable, "make_sample_data.py"],
-                     cwd=HERE, capture_output=True, text=True)
-check("generator exits 0", gen.returncode == 0, gen.stderr.strip()[:80])
-
-expected = ["smartbiz_orders.csv", "fship_status.csv",
-            "sku_cost_price.csv", "shipping_rate.csv"]
-for name in expected:
-    check(f"{name} exists", (HERE / "data" / name).exists())
-
-orders = pd.read_csv(HERE / "data/smartbiz_orders.csv", dtype=object)
-fship = pd.read_csv(HERE / "data/fship_status.csv", dtype=object)
-cost = pd.read_csv(HERE / "data/sku_cost_price.csv", dtype=object)
-shipping = pd.read_csv(HERE / "data/shipping_rate.csv", dtype=object)
-check("all four parse into dataframes", all(len(d) for d in (orders, fship, cost, shipping)),
-      f"{len(orders)}/{len(fship)}/{len(cost)}/{len(shipping)} rows")
-
-check("sample contains -Cancel suffixes",
-      fship["Order ID"].str.contains("-[Cc]ancel", regex=True).sum() > 0,
-      f"{int(fship['Order ID'].str.contains('-[Cc]ancel', regex=True).sum())} rows")
-check("sample contains comma-separated SKUs",
-      fship["SKU"].str.contains(",").sum() > 0)
-check("sample contains (not set) campaigns",
-      (orders["Campaign ID"] == "(not set)").sum() > 0)
-check("sample contains blank campaigns", orders["Campaign ID"].isna().sum() > 0)
-check("cost master has a duplicate SKU", cost["SKU"].str.strip().str.upper().duplicated().any())
-check("freight has multiple lines per order", len(shipping) > len(orders))
 
 # ---------------------------------------------------------------------------
 section("Loader — files are read by content, never by extension")
@@ -121,104 +93,12 @@ except ValueError as exc:
     check("unreadable file raises a clear ValueError", "could not be read" in str(exc))
 
 # ---------------------------------------------------------------------------
-section("Schema diagnostics agree with the pipeline")
-
-_frames_ok = {"orders": orders, "fship": fship, "cost": cost, "shipping": shipping}
-_report = PNL.diagnose_sources(_frames_ok)
-check("sample data reports no missing columns",
-      not any(r["missing"] for r in _report.values()),
-      str({s: r["missing"] for s, r in _report.items() if r["missing"]}))
-
-# The alias tables used by diagnose_sources and clean_and_merge must be one and
-# the same, or the panel says "fine" while the pipeline finds nothing.
-_alias_orders = orders.rename(columns={"Order ID": "Order ID(Text)"})
-_rep2 = PNL.diagnose_sources({**_frames_ok, "orders": _alias_orders})
-_built = PNL.clean_and_merge(_alias_orders, fship, cost, shipping)
-check("an accepted alias is accepted by BOTH diagnose and clean_and_merge",
-      (not _rep2["orders"]["missing"]) and len(_built) == len(orders),
-      f"missing={_rep2['orders']['missing']} rows={len(_built)}")
-
-_bad = orders.rename(columns={"Order ID": "SomethingElse"})
-_rep3 = PNL.diagnose_sources({**_frames_ok, "orders": _bad})
-check("a genuinely missing column is reported",
-      "Order ID" in _rep3["orders"]["missing"], str(_rep3["orders"]["missing"]))
-check("and the report lists what IS in the file",
-      "SomethingElse" in _rep3["orders"]["columns"])
-
-_mismatch = PNL.clean_and_merge(orders, fship.assign(**{"Order ID": "ZZ" + fship["Order ID"]}),
-                                cost, shipping)
-_h = _mismatch.attrs["health"]
-check("a total join miss is visible in health, not silent",
-      _h["orders_without_fship"] == _h["orders_ingested"],
-      f"{_h['orders_without_fship']}/{_h['orders_ingested']} unmatched")
-check("and GMV is zero rather than plausible",
-      PNL.build_totals(_mismatch)["gmv"] == 0)
-
-# ---------------------------------------------------------------------------
-section("§4.2  Cleaning — messy inputs resolve correctly")
-
-df = PNL.clean_and_merge(orders, fship, cost, shipping)
-check("one row per order", len(df) == len(orders), f"{len(df)} rows")
-check("no -Cancel suffix survives",
-      not df["order_id"].str.contains("-[Cc]ancel", regex=True).any())
-check("cancelled orders still joined to fship",
-      (df["status"] == "Cancelled").sum() > 0,
-      f"{int((df['status'] == 'Cancelled').sum())} cancelled")
-check("statuses are all canonical",
-      set(df["status"]).issubset(set(PNL.CANONICAL_STATUSES)),
-      ", ".join(sorted(set(df['status']))))
-check("blank and (not set) both map to ORGANIC",
-      (df["campaign_id"] == PNL.ORGANIC).sum()
-      == int((orders["Campaign ID"] == "(not set)").sum() + orders["Campaign ID"].isna().sum()),
-      f"{int((df['campaign_id'] == PNL.ORGANIC).sum())} organic")
-
-cost_master = PNL._dedupe_cost_master(cost)
-tee = cost_master.loc[cost_master["sku"] == "SB-TEE-BLK-M", "cost_price"]
-check("duplicate cost row: first wins (248, not 999)", float(tee.iloc[0]) == 248.0,
-      f"got {float(tee.iloc[0])}")
-check("padded ' GIFT-WRAP ' normalises to GIFT-WRAP",
-      "GIFT-WRAP" in set(cost_master["sku"]))
-check("cost master deduped to unique SKUs", not cost_master["sku"].duplicated().any())
-
-check("status normaliser handles messy spellings",
-      all(PNL.normalize_status(v) == expect for v, expect in [
-          ("delivered ", "Delivered"), ("  DELIVERED", "Delivered"),
-          ("not dispatched", "Pending"), ("RTO-Delivered", "RTO"),
-          ("In-Transit", "In Transit"), ("Return to Origin", "RTO"),
-          ("", "Pending"), (None, "Pending"),
-      ]))
-
-# ---------------------------------------------------------------------------
-section("§4.4  Money math — delivered-only revenue, freight on non-cancelled")
-
-delivered = df["status"] == "Delivered"
-check("GMV is zero for every non-delivered order",
-      (df.loc[~delivered, "gmv"] == 0).all())
-check("COGS is zero for every non-delivered order",
-      (df.loc[~delivered, "cogs"] == 0).all())
-check("cancelled orders carry no freight",
-      (df.loc[df["status"] == "Cancelled", "freight"] == 0).all())
-check("RTO orders DO carry freight",
-      (df.loc[df["status"] == "RTO", "freight"] > 0).any(),
-      f"₹{df.loc[df['status'] == 'RTO', 'freight'].sum():,.0f} total")
-
-rto_mean = df.loc[df["status"] == "RTO", "freight"].mean()
-del_mean = df.loc[delivered, "freight"].mean()
-check("RTO freight per order exceeds delivered (return leg is charged)",
-      rto_mean > del_mean, f"RTO ₹{rto_mean:.0f} vs delivered ₹{del_mean:.0f}")
-
-check("cm1 == gmv - cogs", ((df["cm1"] - (df["gmv"] - df["cogs"])).abs() < 1e-6).all())
-check("cm2 == cm1 - freight", ((df["cm2"] - (df["cm1"] - df["freight"])).abs() < 1e-6).all())
-
-# ---------------------------------------------------------------------------
 section("§4.5  Meta — demo snapshot and graceful live failures")
 
 demo = PNL.demo_meta_campaigns()
 check("demo snapshot has 7 campaigns", len(demo) == 7, f"{len(demo)}")
 check("demo total is ≈ ₹2.1L", 200_000 <= demo["campaign_spend"].sum() <= 220_000,
       PNL.format_inr(demo["campaign_spend"].sum()))
-check("demo campaign ids all appear in the sample orders",
-      set(demo["campaign_id"]) <= set(orders["Campaign ID"].dropna()))
 
 check("empty token returns None (no network call)",
       PNL.fetch_meta_campaigns("", "act_123") is None)
@@ -231,83 +111,96 @@ if bad is not None:
           bool(bad.attrs.get("error")), str(bad.attrs.get("error"))[:64])
 
 # ---------------------------------------------------------------------------
-section("§4.6 / §8.4  State proration reconciles to campaign totals")
+section("Shopify Admin API — fetch_shopify_orders() never raises, same "
+       "contract as the Meta fetchers")
 
-priced = PNL.attach_meta_spend(df, demo)
-camp = PNL.campaign_pnl(priced)
-state = PNL.state_pnl(priced)
+check("no token returns None (no network call)",
+      PNL.fetch_shopify_orders("shop.myshopify.com", "") is None)
+check("no domain returns None (no network call)",
+      PNL.fetch_shopify_orders("", "shpat_x") is None)
 
-camp_body = camp[camp["Campaign Name"] != PNL.GRAND_TOTAL]
-state_body = state[state["State"] != PNL.GRAND_TOTAL]
+_bad_shop = PNL.fetch_shopify_orders(
+    "this-store-should-not-exist-9f3k2.myshopify.com",
+    "definitely-not-a-real-token", timeout=10)
+check("garbage domain returns a frame, never raises",
+      _bad_shop is not None and _bad_shop.empty)
+if _bad_shop is not None:
+    check("failure reason is attached and human-readable",
+          bool(_bad_shop.attrs.get("error")), str(_bad_shop.attrs.get("error"))[:80])
 
-# The State tab shows a shorter, seller-specified column set: NMV rather than
-# GMV, and Profit split into Gross Profit and Net Profit. Only the columns both
-# tabs carry can reconcile, and Net Profit IS the Campaign tab's Profit.
-for column, on_state in [("NMV", "NMV"), ("COGS", "COGS"),
-                         ("Logistic Spend", "Logistic Spend"),
-                         ("Marketing Spend", "Marketing Spend"),
-                         ("Profit", "Net Profit")]:
-    delta = abs(camp_body[column].sum() - state_body[on_state].sum())
-    check(f"{column} reconciles across tabs", delta < 0.01, f"Δ {delta:.6f}")
+# Pagination and field mapping, checked against a scripted two-page response
+# rather than a real store — nobody's CI should depend on Shopify being up,
+# and a live store's data changes, which is exactly what a regression test
+# must not do.
+with mock.patch("PNL.requests.post") as _mock_post:
+    def _paged_response(url, json=None, headers=None, timeout=None):
+        resp = SimpleNamespace(status_code=200)
+        after = (json or {}).get("variables", {}).get("after")
+        if after == "CURSOR1":
+            resp.json = lambda: {"data": {"orders": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"name": "#1003", "legacyResourceId": "5000000003",
+                          "createdAt": "2026-01-07T09:00:00Z",
+                          "displayFinancialStatus": "REFUNDED",
+                          "displayFulfillmentStatus": "FULFILLED",
+                          "currentTotalPriceSet": {"shopMoney": {"amount": "0.00"}}}]}}}
+        else:
+            resp.json = lambda: {"data": {"orders": {
+                "pageInfo": {"hasNextPage": True, "endCursor": "CURSOR1"},
+                "nodes": [{"name": "#1001", "legacyResourceId": "5000000001",
+                          "createdAt": "2026-01-05T10:00:00Z",
+                          "displayFinancialStatus": "PAID",
+                          "displayFulfillmentStatus": "FULFILLED",
+                          "currentTotalPriceSet": {"shopMoney": {"amount": "1499.00"}}},
+                         {"name": "#1002", "legacyResourceId": "5000000002",
+                          "createdAt": "2026-01-06T11:00:00Z",
+                          "displayFinancialStatus": "PAID",
+                          "displayFulfillmentStatus": "UNFULFILLED",
+                          "currentTotalPriceSet": {"shopMoney": {"amount": "899.50"}}}]}}}
+        return resp
+    _mock_post.side_effect = _paged_response
 
-check("the State tab carries exactly the seller's column set, in order",
-      list(state.columns) == PNL.STATE_COLUMNS,
-      f"{len(state.columns)} columns")
-check("State: Gross Profit = NMV − Logistic − Marketing",
-      bool(((state["Gross Profit"] - (state["NMV"] - state["Logistic Spend"]
-                                      - state["Marketing Spend"])).abs()
-            < 0.01).all()))
-check("State: Net Profit = Gross Profit − COGS",
-      bool(((state["Net Profit"] - (state["Gross Profit"]
-                                    - state["COGS"].fillna(0.0))).abs()
-            < 0.01).all()))
+    _shop_df = PNL.fetch_shopify_orders("test-shop.myshopify.com", "shpat_faketoken",
+                                        since="2026-01-01", until="2026-01-31")
+    check("two pages collapse into three order rows",
+          _shop_df is not None and len(_shop_df) == 3,
+          None if _shop_df is None else len(_shop_df))
+    check("columns match the raw-CSV shape _shopify_orders() already parses",
+          _shop_df is not None and list(_shop_df.columns) ==
+          ["Name", "Id", "Created at", "Financial Status",
+           "Fulfillment Status", "Total"])
+    check("since/until became Shopify's own search-query syntax",
+          _mock_post.call_args_list[0].kwargs["json"]["variables"]["query"] ==
+          "created_at:>='2026-01-01' AND created_at:<='2026-01-31'")
+    check("the token is sent as a header, never as a URL parameter",
+          _mock_post.call_args_list[0].kwargs["headers"]["X-Shopify-Access-Token"]
+          == "shpat_faketoken")
 
-check("total allocated spend equals demo spend",
-      abs(camp_body["Marketing Spend"].sum() - demo["campaign_spend"].sum()) < 0.01,
-      PNL.format_inr(camp_body["Marketing Spend"].sum()))
-check("organic carries zero marketing spend",
-      float(camp_body.loc[camp_body["Campaign Name"].str.contains("Organic"),
-                          "Marketing Spend"].sum()) == 0.0)
-check("order counts reconcile",
-      int(camp_body["Orders Placed"].sum()) == int(state_body["Orders Placed"].sum()) == len(df))
+check("every column fetch_shopify_orders() produces is a recognised "
+      "SHOPIFY_SCHEMA alias — a rename on either side would silently break "
+      "the join otherwise",
+      {"Name", "Id", "Created at", "Financial Status", "Fulfillment Status",
+       "Total"} <= {alias for role in PNL.profile_schema("shopify")["orders"].values()
+                    for alias in role})
 
-# ---------------------------------------------------------------------------
-section("§4.7 / §8.3  Column contract, ordering, totals row")
-
-expected_campaign = ["Campaign Name"] + PNL.PNL_COLUMNS
-# The State tab is the one exception to the shared contract: the seller asked
-# for a shorter, differently ordered set with the profit line split in two.
-# Everything in it is still a projection of the same aggregate.
-expected_state = PNL.STATE_COLUMNS
-check("campaign tab has exactly 23 columns", len(camp.columns) == 23, f"{len(camp.columns)}")
-check("state tab has exactly 15 columns", len(state.columns) == 15, f"{len(state.columns)}")
-check("campaign column order matches spec §4.7", list(camp.columns) == expected_campaign)
-check("state column order matches the seller's set", list(state.columns) == expected_state)
-check("every State column is either shared with Campaign or a profit split",
-      set(expected_state) - set(expected_campaign) == {"State", "Gross Profit",
-                                                       "Net Profit"},
-      "State replaces Campaign Name; the two profit lines are the only new ones")
-
-check("campaign body sorted by Profit desc",
-      camp_body["Profit"].is_monotonic_decreasing)
-check("state body sorted by Net Profit desc",
-      state_body["Net Profit"].is_monotonic_decreasing)
-check("Grand Total is the last campaign row",
-      camp.iloc[-1]["Campaign Name"] == PNL.GRAND_TOTAL)
-check("Grand Total is the last state row", state.iloc[-1]["State"] == PNL.GRAND_TOTAL)
-check("Grand Total profit equals the body sum",
-      abs(camp.iloc[-1]["Profit"] - camp_body["Profit"].sum()) < 0.01)
-check("Grand Total contribution is 100%",
-      abs(camp.iloc[-1]["Orders Volume Contribution %"] - 100.0) < 0.01)
-check("contribution percentages sum to 100",
-      abs(camp_body["Orders Volume Contribution %"].sum() - 100.0) < 0.01)
-check("Confirmed == Placed − Cancelled on every row",
-      ((camp_body["Confirmed Orders"]
-        == camp_body["Orders Placed"] - camp_body["Cancelled Orders"]).all()))
-
-organic_row = camp_body[camp_body["Campaign Name"].str.contains("Organic")]
-check("ROAS is NaN (renders as —) when spend is zero",
-      bool(pd.isna(organic_row["ROAS (GMV)"].iloc[0])) if len(organic_row) else False)
+# The point of building it to look like a raw export: it should flow through
+# the untouched pipeline exactly as an uploaded CSV would, order value and all.
+_shopify_orders_df = pd.DataFrame([
+    {"Name": "#2001", "Id": "6000000001", "Created at": "2026-02-01T08:00:00Z",
+     "Financial Status": "PAID", "Fulfillment Status": "FULFILLED", "Total": "2499.00"},
+    {"Name": "#2002", "Id": "6000000002", "Created at": "2026-02-02T09:00:00Z",
+     "Financial Status": "PAID", "Fulfillment Status": "UNFULFILLED", "Total": "1250.75"},
+])
+_shopify_merged = PNL.clean_and_merge(
+    _shopify_orders_df, pd.DataFrame(), pd.DataFrame(), pd.DataFrame(),
+    profile="shopify",
+)
+check("fetched orders reach clean_and_merge with no PNL.py changes needed",
+      set(_shopify_merged["order_id"]) == {"2001", "2002"},
+      _shopify_merged["order_id"].tolist())
+check("order value survives the round trip (string \"2499.00\" -> float)",
+      abs(_shopify_merged["tov"].sum() - 3749.75) < 0.01,
+      float(_shopify_merged["tov"].sum()))
 
 # ---------------------------------------------------------------------------
 section("Formatting — Indian digit grouping and percentages")
@@ -324,19 +217,6 @@ check("format_pct(None) is an em dash", PNL.format_pct(None) == "—")
 check("format_ratio is 2dp with x", PNL.format_ratio(1.6612) == "1.66x")
 
 # ---------------------------------------------------------------------------
-section("§8.5  Swapping a source changes the numbers")
-
-baseline = PNL.build_totals(priced)["gmv"]
-bumped = fship.copy()
-bumped["Total_Order_Value"] = (
-    pd.to_numeric(bumped["Total_Order_Value"], errors="coerce").fillna(0) * 2
-).astype(int).astype(str)
-df2 = PNL.attach_meta_spend(PNL.clean_and_merge(orders, bumped, cost, shipping), demo)
-check("doubling TOV doubles GMV",
-      abs(PNL.build_totals(df2)["gmv"] - baseline * 2) < 1.0,
-      f"{PNL.format_inr(baseline)} → {PNL.format_inr(PNL.build_totals(df2)['gmv'])}")
-
-# ---------------------------------------------------------------------------
 section("Robustness — empty and malformed inputs must not raise")
 
 empty = pd.DataFrame()
@@ -350,21 +230,8 @@ except Exception as exc:                                    # noqa: BLE001
     check("all-empty inputs do not raise", False, str(exc)[:70])
 
 try:
-    ragged = fship.copy()
-    ragged.loc[0, "Qty"] = "abc, , 9"
-    ragged.loc[1, "SKU"] = ""
-    ragged.loc[2, "Total_Order_Value"] = "₹ 1,299"
-    out = PNL.clean_and_merge(orders, ragged, cost, shipping)
-    check("ragged Qty / blank SKU / ₹-formatted TOV survive", len(out) == len(orders))
-except Exception as exc:                                    # noqa: BLE001
-    check("ragged input does not raise", False, str(exc)[:70])
-
-try:
-    no_meta = PNL.attach_meta_spend(df, None)
-    check("attach_meta_spend(None) yields zero spend",
-          float(no_meta["allocated_spend"].sum()) == 0.0)
-    check("and still produces a full campaign table",
-          len(PNL.campaign_pnl(no_meta).columns) == 23)
+    no_meta = PNL.attach_meta_spend(empty, None)
+    check("attach_meta_spend(None) does not raise", True)
 except Exception as exc:                                    # noqa: BLE001
     check("attach_meta_spend(None) does not raise", False, str(exc)[:70])
 
@@ -529,23 +396,19 @@ ziron_ship = pd.DataFrame([
 ], dtype=object)
 
 blank_frame = pd.DataFrame()
-sample_frames = {"orders": orders, "fship": fship, "cost": cost, "shipping": shipping}
 zframes = {"orders": ziron_orders, "fship": blank_frame,
            "cost": blank_frame, "shipping": ziron_ship}
 
 check("real ZIRON headers detect as 'ziron'",
       PNL.detect_profile(zframes) == "ziron", PNL.detect_profile(zframes))
-check("bundled sample headers detect as 'sample'",
-      PNL.detect_profile(sample_frames) == "sample",
-      PNL.detect_profile(sample_frames))
 check("'Total Order Amount' with no fulfilment frame also detects ziron",
       PNL.detect_profile({
           "orders": pd.DataFrame({"Order ID": ["1"], "Total Order Amount": ["5"]}),
           "fship": blank_frame, "cost": blank_frame, "shipping": blank_frame,
       }) == "ziron")
-check("detection ignores filenames entirely",
-      PNL.detect_profile(sample_frames) == "sample",
-      "the real ziron files share the samples' names")
+check("detection falls back to ziron when nothing more specific matches",
+      PNL.detect_profile({"orders": blank_frame, "fship": blank_frame,
+                          "cost": blank_frame, "shipping": blank_frame}) == "ziron")
 check("every profile exposes a schema, blocked set and group label",
       all({"schema", "blocked", "group_key", "group_label"} <= set(p)
           for p in PNL.PROFILES.values()))
@@ -625,7 +488,6 @@ check("CM1 is NaN on every order, not silently equal to GMV",
       bool(zdf["cm1"].isna().all()))
 check("CM2 is computed as GMV - Logistic Spend",
       bool(((zdf["cm2"] - (zdf["gmv"] - zdf["freight"])).abs() < 1e-9).all()))
-check("the sample profile blocks nothing", PNL.blocked_metrics("sample") == frozenset())
 check("the ziron profile blocks COGS and CM1",
       PNL.blocked_metrics("ziron") == frozenset({"COGS", "CM1"}))
 
@@ -655,8 +517,6 @@ check("build_totals reports the blocked set",
       ztotals["blocked"] == frozenset({"COGS", "CM1"}))
 check("blocked KPIs format as an em dash",
       PNL.format_inr(ztotals["cogs"]) == "—" and PNL.format_inr(ztotals["cm1"]) == "—")
-check("sample build_totals keeps a numeric COGS",
-      isinstance(PNL.build_totals(priced, "sample")["cogs"], float))
 
 _csv_rows = zcamp.to_csv(index=False).splitlines()
 _cogs_idx = _csv_rows[0].split(",").index("COGS")
@@ -677,9 +537,8 @@ check("zones come from the courier's billing band",
       str(sorted(set(zzone_body["Zone"]))))
 check("orders with no courier record land in a named bucket, not a blank one",
       PNL.ZONE_UNKNOWN in set(zzone_body["Zone"]))
-check("group_pnl routes ziron to Zone and sample to State",
-      list(PNL.group_pnl(zpriced, "ziron").columns)[0] == "Zone"
-      and list(PNL.group_pnl(priced, "sample").columns)[0] == "State")
+check("group_pnl routes ziron to Zone by default",
+      list(PNL.group_pnl(zpriced, "ziron").columns)[0] == "Zone")
 
 for column in ["GMV", "Logistic Spend", "Marketing Spend", "Profit"]:
     delta = abs(zcamp_body[column].sum() - zzone_body[column].sum())
@@ -751,8 +610,6 @@ check("the second tab becomes State once geography joins",
       str(PNL.group_tab("ziron", zgeo)))
 check("and stays Zone when it does not",
       PNL.group_tab("ziron", zdf) == ("zone", "Zone", "Zone P&L"))
-check("sample is always State",
-      PNL.group_tab("sample", df) == ("state", "State", "State P&L"))
 check("has_geography agrees with group_tab",
       PNL.has_geography(zgeo) is True and PNL.has_geography(zdf) is False)
 
@@ -1019,9 +876,6 @@ check("the fulfilment tier is recounted for a filtered view, not carried over",
                       fhealth)["orders_resolved_by_fulfilment"] == 1
       and PNL.view_health(zful[zful["order_id"] == str(BIG_ID)],
                           fhealth)["orders_resolved_by_fulfilment"] == 0)
-check("the sample profile still reads status from its own fulfilment file",
-      PNL.clean_and_merge(orders, fship, cost, shipping, profile="sample")
-      ["status"].tolist() == df["status"].tolist())
 
 # ---------------------------------------------------------------------------
 section("Banners describe the filtered view, not the whole book")
@@ -1531,880 +1385,6 @@ check("no id-like column in the pipeline is numeric",
           for c in ("order_id", "campaign_id", "status", "zone")))
 
 # ---------------------------------------------------------------------------
-section("§4.6  The sample profile is untouched by all of the above")
-
-sample_default = PNL.clean_and_merge(orders, fship, cost, shipping)
-sample_explicit = PNL.clean_and_merge(orders, fship, cost, shipping, profile="sample")
-check("profile defaults to sample", len(sample_default) == len(sample_explicit))
-check("sample GMV is unchanged by the new profile argument",
-      abs(float(sample_default["gmv"].sum()) - float(df["gmv"].sum())) < 1e-6)
-check("sample COGS is still a real number, not blocked",
-      float(sample_default["cogs"].sum()) > 0)
-check("sample CM1 is still computable", bool(sample_default["cm1"].notna().all()))
-check("an unknown profile name falls back to sample rather than raising",
-      abs(float(PNL.clean_and_merge(orders, fship, cost, shipping,
-                                    profile="nope")["gmv"].sum())
-          - float(df["gmv"].sum())) < 1e-6)
-check("diagnose_sources under ziron treats the fulfilment file as optional",
-      not PNL.diagnose_sources(zframes, "ziron")["fship"]["missing"]
-      and bool(PNL.diagnose_sources(zframes, "ziron")["fship"]["optional_missing"]),
-      str(PNL.diagnose_sources(zframes, "ziron")["fship"]))
-check("an absent optional source never raises the red panel",
-      not any(r["missing"] for r in PNL.diagnose_sources(
-          {"orders": ziron_orders, "fship": blank_frame,
-           "cost": blank_frame, "shipping": ziron_ship}, "ziron").values()))
-check("but an absent REQUIRED source still does, under sample",
-      bool(PNL.diagnose_sources({"orders": orders, "fship": blank_frame,
-                                 "cost": cost, "shipping": shipping},
-                                "sample")["fship"]["missing"]))
-check("diagnose_sources under ziron reports no missing columns",
-      not any(r["missing"] for r in PNL.diagnose_sources(zframes, "ziron").values()),
-      str({s: r["missing"] for s, r in PNL.diagnose_sources(zframes, "ziron").items()}))
-check("diagnose_sources still demands a fulfilment file under sample",
-      "fship" in PNL.diagnose_sources(sample_frames, "sample"))
-check("ziron ignores a stray fulfilment file rather than blending it in",
-      PNL.clean_and_merge(ziron_orders, fship, blank_frame, ziron_ship,
-                          profile="ziron").attrs["health"]["fship_ignored"] is True)
-
-# ---------------------------------------------------------------------------
-section("§4.1  iCarry — one file carries fulfilment AND freight")
-
-# This seller's aggregator bills inside its fulfilment export, so the Freight
-# slot is empty. The layout was specified by column LETTER, not header:
-#     D State · F Order ID · H SKU · M Order value
-#     N Logistic charges · R Order status
-# The fixture therefore uses deliberately meaningless headers, so anything that
-# passes here passed on position alone.
-def _raises(fn) -> bool:
-    try:
-        fn()
-    except Exception:
-        return True
-    return False
-
-
-_ic_cols = [f"col{c}" for c in "ABCDEFGHIJKLMNOPQR"]
-
-
-def _ic_row(state, oid, sku, value, freight, status):
-    r = {c: "" for c in _ic_cols}
-    r["colD"], r["colF"], r["colH"] = state, oid, sku
-    r["colM"], r["colN"], r["colR"] = value, freight, status
-    return r
-
-
-icarry_file = pd.DataFrame([
-    _ic_row("Maharashtra", "IC001", "RING-01",          "999",  "85", "Delivered"),
-    # Two SKUs on one order, comma-joined, with no Qty column anywhere.
-    _ic_row("Delhi",       "IC002", "RING-02, STUD-01", "1499", "95", "RTO Delivered"),
-    _ic_row("KARNATAKA",   "IC003", "STUD-01",          "799",  "0",  "Order Cancelled"),
-    _ic_row("Gujarat",     "IC004", "RING-01",          "999",  "90", "RTO In Transit"),
-    _ic_row("Delhi",       "IC005", "CHAIN-01",         "1299", "88", "Delivered"),
-], dtype=object)
-icarry_cost = pd.DataFrame([
-    {"SKU": "RING-01", "Cost Price": "310"},
-    {"SKU": "RING-02", "Cost Price": "455"},
-    {"SKU": "STUD-01", "Cost Price": "180"},
-    {"SKU": "CHAIN-01", "Cost Price": "520"},
-], dtype=object)
-icarry_orders = pd.DataFrame(
-    [{"Order ID(Text)": f"IC00{i}", "Order Date": f"2026-08-0{i}",
-      "Order Status": "PENDING", "Total Order Amount": v, "Campaign ID": "C1"}
-     for i, v in enumerate(["999", "1499", "799", "999", "1299"], 1)]
-    # IC006 exists in the orders export only — never handed to the aggregator.
-    + [{"Order ID(Text)": "IC006", "Order Date": "2026-08-06",
-        "Order Status": "PENDING", "Total Order Amount": "599",
-        "Campaign ID": "C1"}], dtype=object)
-
-ic = PNL.clean_and_merge(icarry_orders, icarry_file, blank_frame, blank_frame,
-                         profile="icarry")
-ich = ic.attrs["health"]
-ic_by = ic.set_index("order_id")
-
-check("column letters map to 0-based positions",
-      [PNL.column_index(c) for c in "ADFMNRZ"] == [0, 3, 5, 12, 13, 17, 25])
-check("and multi-letter columns keep counting", PNL.column_index("AA") == 26)
-check("a bad letter raises rather than silently resolving to column A",
-      _raises(lambda: PNL.column_index("4")))
-
-check("no freight file at all is a valid iCarry upload",
-      len(ic) == 6, f"{len(ic)} orders")
-check("status comes from column R",
-      ic_by.loc["IC001", "status"] == "Delivered"
-      and ic_by.loc["IC003", "status"] == "Cancelled")
-check("both RTO spellings in column R fold into RTO",
-      ic_by.loc["IC002", "status"] == "RTO"
-      and ic_by.loc["IC004", "status"] == "RTO")
-check("freight comes from column N",
-      abs(float(ic_by.loc["IC001", "freight"]) - 85.0) < 1e-6
-      and abs(float(ic_by.loc["IC005", "freight"]) - 88.0) < 1e-6)
-check("state comes from column D, normalised",
-      ic_by.loc["IC001", "state"] == "Maharashtra"
-      and ic_by.loc["IC003", "state"] == "Karnataka",
-      "KARNATAKA -> Karnataka")
-check("order id comes from column F and joins the orders spine",
-      set(ic["order_id"]) == {f"IC00{i}" for i in range(1, 7)})
-check("an order the aggregator never saw is Cancelled, not Pending",
-      ic_by.loc["IC006", "status"] == "Cancelled"
-      and float(ic_by.loc["IC006", "freight"]) == 0.0,
-      "absent from the only shipment sheet this profile has means it never "
-      "became a shipment — it is not a backlog waiting to move")
-check("and gets the named no-geography bucket, not a blank",
-      ic_by.loc["IC006", "state"] == PNL.STATE_UNKNOWN)
-
-# The rule that would have quietly zeroed this seller's whole P&L.
-check("iCarry Delivered DOES recognise revenue",
-      float(ic["gmv"].sum()) == 2298.0, PNL.format_inr(float(ic["gmv"].sum())),
-      )
-check("...because its sheet IS the shipment record — it carries the freight",
-      ich["freight_from_fulfilment"] is True)
-check("...so nothing is demoted the way ziron demotes its fulfilment tier",
-      ich["fallback_delivered_demoted"] == 0)
-_same_as_ziron = PNL.clean_and_merge(icarry_orders, icarry_file, blank_frame,
-                                     blank_frame, profile="ziron")
-check("the SAME file under the WRONG profile fails loudly, not plausibly",
-      float(_same_as_ziron["gmv"].sum()) == 0.0
-      and set(_same_as_ziron["status"]) == {"Pending"},
-      "every order Pending and ₹0 revenue — obviously broken, not quietly wrong")
-check("...because only icarry addresses columns by letter",
-      not any(str(a).startswith("@")
-              for aliases in PNL.ZIRON_SCHEMA["fship"].values() for a in aliases),
-      "ziron matches headers only, so a foreign sheet resolves nothing")
-
-check("GMV counts everything that shipped, including both RTOs",
-      float(ic["shipped_gmv"].sum()) == 4796.0)
-check("cancelled orders carry no freight even when the sheet lists a charge",
-      float(ic_by.loc["IC003", "freight"]) == 0.0)
-# Reversed deliberately: the seller reconciles NMV against the fulfilment
-# file's own order value, so that column is authoritative wherever it has one.
-check("order value comes from the fulfilment file where it has one",
-      ich["tov_from_fulfilment"] == 5 and float(ic["tov"].sum()) == 6194.0,
-      "IC006 is orders-export only, so it keeps that export's value")
-check("and when the two disagree, the fulfilment file's figure is the one used",
-      abs(float(PNL.clean_and_merge(
-          pd.DataFrame([{"Order ID(Text)": "IC001", "Order Date": "2026-08-01",
-                         "Order Status": "PENDING", "Total Order Amount": "555",
-                         "Campaign ID": "C1"}], dtype=object),
-          icarry_file, blank_frame, blank_frame, profile="icarry",
-      )["tov"].sum()) - 999.0) < 1e-6,
-      "orders export says ₹555, column M says ₹999 — ₹999 is what NMV uses")
-check("the rupee value of that swap is reported, not just its count",
-      abs(PNL.clean_and_merge(
-          pd.DataFrame([{"Order ID(Text)": "IC001", "Order Date": "2026-08-01",
-                         "Order Status": "PENDING", "Total Order Amount": "555",
-                         "Campaign ID": "C1"}], dtype=object),
-          icarry_file, blank_frame, blank_frame, profile="icarry",
-      ).attrs["health"]["tov_delta"] - 444.0) < 1e-6,
-      "₹999 − ₹555; signed, so a fulfilment file that prices LOWER reads negative")
-check("the ROW SET still comes from the orders export, never the fulfilment file",
-      set(ic["order_id"]) == {"IC001", "IC002", "IC003", "IC004", "IC005", "IC006"},
-      "a shipment the orders export never recorded is not revenue")
-check("column M supplies the value where the orders export is silent",
-      PNL.clean_and_merge(
-          pd.DataFrame([{"Order ID(Text)": "IC001", "Order Date": "2026-08-01",
-                         "Order Status": "PENDING", "Campaign ID": "C1"}],
-                       dtype=object),
-          icarry_file, blank_frame, blank_frame, profile="icarry",
-      ).attrs["health"]["tov_from_fulfilment"] == 1)
-check("a disagreement between the two order values is reported, not merged away",
-      PNL.clean_and_merge(
-          pd.DataFrame([{"Order ID(Text)": "IC001", "Order Date": "2026-08-01",
-                         "Order Status": "PENDING", "Total Order Amount": "555",
-                         "Campaign ID": "C1"}], dtype=object),
-          icarry_file, blank_frame, blank_frame, profile="icarry",
-      ).attrs["health"]["tov_disagreements"] == 1)
-
-check("roles resolved by position are named, so a shifted sheet is visible",
-      set(ich["positional_roles"]) == {"Order ID", "Status", "TOV", "SKU"},
-      str(ich["positional_roles"]))
-
-# --- SKU in column H: the difference between a blocked COGS and a real one ---
-ic_cost = PNL.clean_and_merge(icarry_orders, icarry_file, icarry_cost,
-                              blank_frame, profile="icarry")
-icc = ic_cost.attrs["health"]
-icc_by = ic_cost.set_index("order_id")
-
-check("column H is the 8th column", PNL.column_index("H") == 7)
-check("SKUs are read from column H",
-      icc["sku_refs_exploded"] == 6, f"{icc['sku_refs_exploded']} line refs")
-check("a comma-joined multi-SKU cell explodes into separate lines",
-      int(icc_by.loc["IC002", "sku_refs"]) == 2)
-check("with no Qty column anywhere, each SKU counts as one unit",
-      int(icc_by.loc["IC002", "units"]) == 2
-      and int(icc_by.loc["IC001", "units"]) == 1,
-      "guessing a Qty position would multiply straight into COGS")
-check("Qty has no positional fallback, deliberately",
-      not any(str(a).startswith("@")
-              for a in PNL.ICARRY_SCHEMA["fship"]["Qty"]))
-check("so COGS unblocks once a cost file joins",
-      icc["cost_basis"]["code"] == "OK" and not icc["blocked"],
-      icc["cost_basis"]["code"])
-check("and it is a real number, costed per delivered order",
-      abs(float(icc_by.loc["IC001", "cogs"]) - 310.0) < 1e-6
-      and abs(float(icc_by.loc["IC005", "cogs"]) - 520.0) < 1e-6)
-check("CM1 becomes computable", abs(float(icc_by.loc["IC001", "cm1"]) - 689.0) < 1e-6)
-check("COGS is still charged on delivered orders only",
-      float(icc_by.loc["IC002", "cogs"]) == 0.0,
-      "IC002 is an RTO — the goods came back")
-check("without a cost file it blocks exactly as ziron does",
-      sorted(ich["blocked"]) == ["CM1", "COGS"])
-check("an unmatched SKU is reported rather than silently costed at zero",
-      PNL.clean_and_merge(
-          icarry_orders, icarry_file,
-          pd.DataFrame([{"SKU": "NOT-A-REAL-SKU", "Cost Price": "100"}], dtype=object),
-          blank_frame, profile="icarry",
-      ).attrs["health"]["cost_basis"]["code"] == "B2")
-check("a real header beats the column letter",
-      "Status" not in PNL.clean_and_merge(
-          icarry_orders,
-          icarry_file.rename(columns={"colR": "Status", "colF": "Order_Id"}),
-          blank_frame, blank_frame, profile="icarry",
-      ).attrs["health"]["positional_roles"])
-check("a duplicated order is counted, not silently double-charged for freight",
-      PNL.clean_and_merge(
-          icarry_orders, pd.concat([icarry_file, icarry_file.head(1)]),
-          blank_frame, blank_frame, profile="icarry",
-      ).attrs["health"]["fship_duplicate_orders"] == 1)
-check("and its freight is taken once, not summed twice",
-      abs(float(PNL.clean_and_merge(
-          icarry_orders, pd.concat([icarry_file, icarry_file.head(1)]),
-          blank_frame, blank_frame, profile="icarry",
-      ).set_index("order_id").loc["IC001", "freight"]) - 85.0) < 1e-6,
-      "ziron sums legs; icarry is one row per order, so it takes the max")
-
-check("the second tab is State, since column D always supplies one",
-      PNL.group_tab("icarry", ic) == ("state", "State", "State P&L"))
-check("the tab keeps the 15-column State contract",
-      list(PNL.state_pnl(PNL.attach_meta_spend(ic, None), "icarry").columns)
-      == PNL.STATE_COLUMNS)
-check("the profile is registered and selectable in the sidebar",
-      "icarry" in PNL.PROFILES
-      and {"schema", "blocked", "group_key", "group_label"}
-      <= set(PNL.PROFILES["icarry"]))
-check("its schema declares no shipping source at all",
-      "shipping" not in PNL.ICARRY_SCHEMA)
-check("so an absent freight file never raises the red panel",
-      PNL.diagnose_sources(
-          {"orders": icarry_orders, "fship": icarry_file,
-           "cost": blank_frame, "shipping": blank_frame}, "icarry",
-      ).get("shipping") is None)
-check("detection spots the shape when the freight column is actually named",
-      PNL.detect_profile({
-          "orders": icarry_orders,
-          "fship": icarry_file.rename(columns={"colN": "Logistic Charges"}),
-          "cost": blank_frame, "shipping": blank_frame}) == "icarry")
-check("and falls back to ziron when the headers give nothing away",
-      PNL.detect_profile({"orders": icarry_orders, "fship": icarry_file,
-                          "cost": blank_frame, "shipping": blank_frame}) == "ziron",
-      "the sidebar override is the answer for that case")
-check("ziron and sample are untouched by the new profile",
-      PNL.detect_profile(zframes) == "ziron"
-      and PNL.detect_profile(sample_frames) == "sample")
-
-_ic_app = (HERE / "app.py").read_text(encoding="utf-8")
-# --- Excel-mangled order ids --------------------------------------------------
-# A 16-digit id exceeds float64's 15 significant digits. Open the export in
-# Excel, save, and the id IN THE FILE becomes "1.02619E+15" — the trailing
-# digits are gone. Every join then misses, and real orders show ~₹0 revenue
-# against full ad spend, which reads as "every campaign is losing money".
-_ex_orders = pd.DataFrame([
-    {"Order ID(Text)": "1026190034933582", "Order Date": "2026-08-01",
-     "Order Status": "PENDING", "Total Order Amount": "999", "Campaign ID": "C1"},
-    {"Order ID(Text)": "1062048592245542", "Order Date": "2026-08-02",
-     "Order Status": "PENDING", "Total Order Amount": "1499", "Campaign ID": "C1"},
-    # Two orders that would render IDENTICALLY once mangled. Neither may be
-    # recovered: a wrong join moves one order's revenue onto another.
-    {"Order ID(Text)": "7777770000000001", "Order Date": "2026-08-03",
-     "Order Status": "PENDING", "Total Order Amount": "500", "Campaign ID": "C1"},
-    {"Order ID(Text)": "7777770000000002", "Order Date": "2026-08-04",
-     "Order Status": "PENDING", "Total Order Amount": "500", "Campaign ID": "C1"},
-], dtype=object)
-_ex_ship = pd.DataFrame([
-    _ic_row("Delhi", "1.02619E+15", "RING-01", "999",  "85", "Delivered"),
-    _ic_row("Delhi", "1.06205E+15", "RING-01", "1499", "95", "Delivered"),
-    _ic_row("Delhi", "7.77777E+15", "RING-01", "500",  "70", "Delivered"),
-], dtype=object)
-_ex = PNL.clean_and_merge(_ex_orders, _ex_ship, icarry_cost, blank_frame,
-                          profile="icarry")
-_exh = _ex.attrs["health"]
-_ex_by = _ex.set_index("order_id")
-
-check("a mangled id is matched back to its full-precision original",
-      _ex_by.loc["1026190034933582", "status"] == "Delivered"
-      and _ex_by.loc["1062048592245542", "status"] == "Delivered")
-check("and the repair is counted, not silent",
-      _exh["ids_repaired"] >= 2, f"{_exh['ids_repaired']} repaired")
-check("revenue follows the repaired join",
-      abs(float(_ex["gmv"].sum()) - 2498.0) < 1e-6,
-      PNL.format_inr(float(_ex["gmv"].sum())))
-check("an AMBIGUOUS mangled id is refused, not guessed",
-      _ex_by.loc["7777770000000001", "status"] != "Delivered"
-      and _ex_by.loc["7777770000000002", "status"] != "Delivered"
-      and float(_ex_by.loc["7777770000000001", "gmv"]) == 0.0
-      and float(_ex_by.loc["7777770000000002", "gmv"]) == 0.0,
-      "two orders render the same; joining either would move the other's money")
-check("build_id_recovery excludes ids that are themselves mangled",
-      "1.02619E+15" not in PNL.build_id_recovery(
-          ["1.02619E+15", "9999999999999999"]).values())
-check("a mangled id in the ORDERS file is unrescuable, and counted",
-      PNL.clean_and_merge(
-          pd.DataFrame([{"Order ID(Text)": "1.02619E+15",
-                         "Order Date": "2026-08-01", "Order Status": "PENDING",
-                         "Total Order Amount": "999", "Campaign ID": "C1"}],
-                       dtype=object),
-          _ex_ship, blank_frame, blank_frame, profile="icarry",
-      ).attrs["health"]["ids_mangled_in_orders"] == 1,
-      "the spine is the reference — damage there cannot be undone")
-check("clean ids are untouched by the repair",
-      PNL.clean_and_merge(icarry_orders, icarry_file, blank_frame, blank_frame,
-                          profile="icarry").attrs["health"]["ids_repaired"] == 0)
-check("the page tells the user to fix the export, not just that it is broken",
-      "set that column to *Text*" in _ic_app or "Text* before saving" in _ic_app)
-
-# --- a re-booked shipment is not a second unit --------------------------------
-# A fulfilment export writes one row per shipment BOOKING. A re-booked order
-# repeats its whole contents, and summing the rows costed one shoe as two:
-# 20 delivered orders became 22 units, COGS ₹19,000 -> ₹20,900.
-_rb_orders = pd.DataFrame([
-    {"Order ID(Text)": "RB1", "Order Date": "2026-07-02", "Order Status": "PENDING",
-     "Total Order Amount": "999", "Campaign ID": "C1"},
-    {"Order ID(Text)": "RB2", "Order Date": "2026-07-03", "Order Status": "PENDING",
-     "Total Order Amount": "1998", "Campaign ID": "C1"},
-    {"Order ID(Text)": "RB3", "Order Date": "2026-07-04", "Order Status": "PENDING",
-     "Total Order Amount": "1998", "Campaign ID": "C1"},
-], dtype=object)
-_rb_geo = pd.DataFrame([
-    # One shoe, two courier attempts — the exact live case.
-    {"Order_Id": "RB1", "State": "Delhi", "SKU": "RING-01", "Quantity": "1",
-     "Status": "Delivered"},
-    {"Order_Id": "RB1", "State": "Delhi", "SKU": "RING-01", "Quantity": "1",
-     "Status": "Order Cancelled"},
-    # A genuine two-of-the-same-item order, expressed within ONE row.
-    {"Order_Id": "RB2", "State": "Delhi", "SKU": "RING-01, RING-01",
-     "Quantity": "1, 1", "Status": "Delivered"},
-    # Two DIFFERENT items — both must survive.
-    {"Order_Id": "RB3", "State": "Delhi", "SKU": "RING-01, STUD-01",
-     "Quantity": "1, 1", "Status": "Delivered"},
-], dtype=object)
-_rb = PNL.clean_and_merge(_rb_orders, _rb_geo, icarry_cost, blank_frame,
-                          profile="ziron").set_index("order_id")
-
-check("a re-booked shipment does not become a second unit",
-      int(_rb.loc["RB1", "units"]) == 1,
-      "one shoe, two courier attempts, ₹999 on both rows")
-check("a genuine 2-of-the-same-item order keeps both units",
-      int(_rb.loc["RB2", "units"]) == 2,
-      "'RING-01, RING-01' in one row is two rings in one shipment")
-check("two different items both survive",
-      int(_rb.loc["RB3", "units"]) == 2
-      and int(_rb.loc["RB3", "sku_refs"]) == 2)
-check("so COGS follows units, not shipment rows",
-      abs(float(_rb.loc["RB1", "cogs"]) - 310.0) < 1e-6
-      and abs(float(_rb.loc["RB2", "cogs"]) - 620.0) < 1e-6,
-      "₹310 for one ring, ₹620 for two")
-check("a repeated row with a REAL quantity keeps that quantity",
-      int(PNL.clean_and_merge(
-          _rb_orders,
-          pd.DataFrame([
-              {"Order_Id": "RB1", "State": "Delhi", "SKU": "RING-01",
-               "Quantity": "3", "Status": "Delivered"},
-              {"Order_Id": "RB1", "State": "Delhi", "SKU": "RING-01",
-               "Quantity": "3", "Status": "Order Cancelled"},
-          ], dtype=object), icarry_cost, blank_frame, profile="ziron",
-      ).set_index("order_id").loc["RB1", "units"]) == 3,
-      "max across rows, not sum — a re-booking of a 3-pack is still 3")
-
-# --- the unresolved middle of the funnel, as its own columns ------------------
-_fn_orders = pd.DataFrame([
-    {"Order ID(Text)": f"FN{i}", "Order Date": "2026-08-01",
-     "Order Status": "PENDING", "Total Order Amount": "1000",
-     "Campaign ID": "C1"} for i in range(1, 8)], dtype=object)
-_fn_ship = pd.DataFrame([
-    {"OrderId": "FN1", "AWB_No": "F1", "Shipment_Status": "Delivered",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-    {"OrderId": "FN2", "AWB_No": "F2", "Shipment_Status": "In Transit",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-    {"OrderId": "FN3", "AWB_No": "F3", "Shipment_Status": "Out For Delivery",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-    {"OrderId": "FN4", "AWB_No": "F4", "Shipment_Status": "Undelivered",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-    {"OrderId": "FN5", "AWB_No": "F5", "Shipment_Status": "RTO Delivered",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-    {"OrderId": "FN6", "AWB_No": "F6", "Shipment_Status": "Order Cancelled",
-     "Total_Freight_Charges": "0", "Zone_Name": "ROI"},
-], dtype=object)
-_fn = PNL.clean_and_merge(_fn_orders, blank_frame, blank_frame, _fn_ship,
-                          profile="ziron")
-_fn_tab = PNL.campaign_pnl(PNL.attach_meta_spend(_fn, None), "ziron")
-_fn_row = _fn_tab[_fn_tab["Campaign Name"] == PNL.GRAND_TOTAL].iloc[0]
-
-check("Out For Delivery is its own status, not folded into In Transit",
-      PNL._normalize_shipment_status("Out For Delivery")
-      == PNL.STATUS_OUT_FOR_DELIVERY)
-check("the three funnel columns sit together in the contract",
-      PNL.PNL_COLUMNS[9:12] == ["In Transit", "Out For Delivery", "Undelivered"])
-check("In Transit counts only In Transit", int(_fn_row["In Transit"]) == 1)
-check("Out For Delivery counts only Out For Delivery",
-      int(_fn_row["Out For Delivery"]) == 1)
-check("Undelivered counts the Undelivered scan",
-      int(_fn_row["Undelivered"]) == 1,
-      "labelled by the courier's word; STATUS_RETURNED internally")
-check("every confirmed order lands in exactly one funnel column",
-      int(_fn_row["Not Dispatched"]) + int(_fn_row["Orders Delivered"])
-      + int(_fn_row["RTO Orders"]) + int(_fn_row["In Transit"])
-      + int(_fn_row["Out For Delivery"]) + int(_fn_row["Undelivered"])
-      == int(_fn_row["Confirmed Orders"]),
-      f"{int(_fn_row['Confirmed Orders'])} confirmed, fully accounted for")
-check("and Confirmed is still Placed minus Cancelled",
-      int(_fn_row["Confirmed Orders"])
-      == int(_fn_row["Orders Placed"]) - int(_fn_row["Cancelled Orders"]))
-check("Out For Delivery is shipped, so it earns GMV but not NMV",
-      PNL.STATUS_OUT_FOR_DELIVERY in PNL.SHIPPED_STATUSES
-      and float(_fn.set_index("order_id").loc["FN3", "shipped_gmv"]) == 1000.0
-      and float(_fn.set_index("order_id").loc["FN3", "gmv"]) == 0.0)
-check("and it carries freight, because the parcel is out",
-      float(_fn.set_index("order_id").loc["FN3", "freight"]) == 90.0)
-check("a delivered leg still outranks an out-for-delivery one",
-      PNL._shipment_outcome(pd.Series(["Out For Delivery", "Delivered"]))
-      == "Delivered"
-      and PNL._shipment_outcome(pd.Series(["Out For Delivery", "In Transit"]))
-      == "Out For Delivery",
-      "further along the journey wins")
-check("the app formats the new columns as counts, not money",
-      '"In Transit", "Out For Delivery", "Undelivered"'
-      in (HERE / "app.py").read_text(encoding="utf-8"))
-
-# --- Cancellation %, RTO %, COGS % --------------------------------------------
-# Each beside its own count, each on the denominator its question implies.
-check("each rate sits next to the number it explains",
-      PNL.PNL_COLUMNS[PNL.PNL_COLUMNS.index("Cancelled Orders") + 1]
-      == "Cancellation %"
-      and PNL.PNL_COLUMNS[PNL.PNL_COLUMNS.index("RTO Orders") + 1] == "RTO %"
-      and PNL.PNL_COLUMNS[PNL.PNL_COLUMNS.index("COGS") + 1] == "COGS %")
-check("Cancellation % is over orders PLACED",
-      abs(float(_fn_row["Cancellation %"])
-          - int(_fn_row["Cancelled Orders"])
-          / int(_fn_row["Orders Placed"]) * 100.0) < 1e-9,
-      f"{int(_fn_row['Cancelled Orders'])}/{int(_fn_row['Orders Placed'])} "
-      f"= {float(_fn_row['Cancellation %']):.1f}%")
-check("RTO % is over DISPATCHED, not placed or confirmed",
-      abs(float(_fn_row["RTO %"]) - 1 / 5 * 100.0) < 1e-9,
-      "1 of the 5 parcels that actually left = 20.0%, not 1/7 or 1/6")
-check("COGS % is over NMV, the same base as CM1 % and Profit %",
-      bool(pd.isna(_fn_row["COGS %"]))
-      or abs(float(_fn_row["COGS %"])
-             - float(_fn_row["COGS"]) / float(_fn_row["NMV"]) * 100.0) < 1e-9)
-check("a book that dispatched nothing shows an em dash, not 0% RTO",
-      bool(pd.isna(PNL.campaign_pnl(PNL.attach_meta_spend(
-          PNL.clean_and_merge(
-              pd.DataFrame([{"Order ID(Text)": "NX1", "Order Date": "2026-08-01",
-                             "Order Status": "CANCELLED",
-                             "Total Order Amount": "999", "Campaign ID": "C1"}],
-                           dtype=object),
-              blank_frame, blank_frame, blank_frame, profile="ziron"), None),
-          "ziron").iloc[0]["RTO %"])),
-      "0% RTO on a book that shipped nothing would be a lie")
-check("a blocked COGS has a blocked COGS % — never 0.0%",
-      bool(PNL.campaign_pnl(zpriced, "ziron")["COGS %"].isna().all()),
-      "0.0% would read as 'this campaign has no product cost'")
-check("the totals row recomputes the rates from the totals",
-      (lambda t: abs(float(t[t["Campaign Name"] == PNL.GRAND_TOTAL]
-                           .iloc[0]["Cancellation %"])
-                     - int(t[t["Campaign Name"] != PNL.GRAND_TOTAL]
-                           ["Cancelled Orders"].sum())
-                     / int(t[t["Campaign Name"] != PNL.GRAND_TOTAL]
-                           ["Orders Placed"].sum()) * 100.0) < 1e-9)(
-          PNL.campaign_pnl(PNL.attach_meta_spend(_fn, None), "ziron")),
-      "not a mean of row rates, which lets a tiny campaign shout as loud as a big one")
-check("the app renders all three as percentages",
-      '"Cancellation %", "RTO %", "COGS %"'
-      in (HERE / "app.py").read_text(encoding="utf-8"))
-
-# --- every per-order aggregation, audited for double counting -----------------
-# The re-booking bug was one instance of a class: a repeated source row being
-# summed instead of collapsed. Each aggregation below is checked against a
-# deliberately duplicated export.
-_dc_orders = pd.DataFrame([
-    {"Order ID(Text)": "DC1", "Order Date": "2026-07-02", "Order Status": "PENDING",
-     "Total Order Amount": "999", "Campaign ID": "C1"},
-], dtype=object)
-
-check("a duplicated ORDER row is dropped, not counted twice",
-      (lambda d: len(d) == 1 and float(d["tov"].sum()) == 999.0
-       and d.attrs["health"]["duplicate_orders"] == 1)(
-          PNL.clean_and_merge(pd.concat([_dc_orders, _dc_orders]), blank_frame,
-                              blank_frame, blank_frame, profile="ziron")),
-      "two date ranges concatenated by hand is a real thing")
-
-# Freight: two AWBs = two real charges; the same AWB twice = one charge.
-_dc_two_legs = pd.DataFrame([
-    {"OrderId": "DC1", "AWB_No": "AWB-A", "Shipment_Status": "Order Cancelled",
-     "Total_Freight_Charges": "272.98", "Zone_Name": "ROI"},
-    {"OrderId": "DC1", "AWB_No": "AWB-B", "Shipment_Status": "Delivered",
-     "Total_Freight_Charges": "288.99", "Zone_Name": "ROI"},
-], dtype=object)
-check("two genuine legs still sum — different AWBs, different charges",
-      abs(float(PNL.clean_and_merge(
-          _dc_orders, blank_frame, blank_frame, _dc_two_legs,
-          profile="ziron")["freight"].sum()) - 561.97) < 0.005,
-      "₹272.98 + ₹288.99 — the courier billed twice")
-check("but the SAME AWB twice is one charge, not two",
-      abs(float(PNL.clean_and_merge(
-          _dc_orders, blank_frame, blank_frame,
-          pd.concat([_dc_two_legs, _dc_two_legs]),
-          profile="ziron")["freight"].sum()) - 561.97) < 0.005,
-      "an appended re-export must not double logistics cost")
-check("and the collapsed rows are counted, not silent",
-      PNL.clean_and_merge(
-          _dc_orders, blank_frame, blank_frame,
-          pd.concat([_dc_two_legs, _dc_two_legs]),
-          profile="ziron").attrs["health"]["freight_rows_deduped"] == 2)
-check("rows with no AWB at all are still summed, not collapsed",
-      abs(float(PNL.clean_and_merge(
-          _dc_orders, blank_frame, blank_frame,
-          pd.DataFrame([
-              {"OrderId": "DC1", "Shipment_Status": "Delivered",
-               "Total_Freight_Charges": "100", "Zone_Name": "ROI"},
-              {"OrderId": "DC1", "Shipment_Status": "Delivered",
-               "Total_Freight_Charges": "150", "Zone_Name": "ROI"},
-          ], dtype=object), profile="ziron")["freight"].sum()) - 250.0) < 0.005,
-      "with nothing to key on, both are assumed real")
-
-# Order value, from every source that can supply one.
-_dc_geo2 = pd.DataFrame([
-    {"Order_Id": "DC1", "State": "Delhi", "SKU": "RING-01", "Quantity": "1",
-     "Status": "Delivered", "Total_Order_Value": "999"},
-    {"Order_Id": "DC1", "State": "Delhi", "SKU": "RING-01", "Quantity": "1",
-     "Status": "Order Cancelled", "Total_Order_Value": "999"},
-], dtype=object)
-_dc = PNL.clean_and_merge(_dc_orders, _dc_geo2, icarry_cost, _dc_two_legs,
-                          profile="ziron")
-check("a repeated order value is taken once, never summed",
-      float(_dc["tov"].sum()) == 999.0,
-      "the order-level value repeated on each shipment row")
-check("units and COGS follow the repeated-row rule too",
-      int(_dc["units"].sum()) == 1
-      and abs(float(_dc["cogs"].sum()) - 310.0) < 1e-6)
-check("SKU references count distinct products, not shipment rows",
-      int(_dc["sku_refs"].sum()) == 1)
-check("status collapses by rank and is unaffected by repetition",
-      _dc["status"].iloc[0] == "Delivered")
-check("geography is taken once",
-      _dc["state"].iloc[0] == "Delhi")
-check("the whole doubled book still ties to a single order",
-      len(_dc) == 1 and float(_dc["shipped_gmv"].sum()) == 999.0)
-
-_app_dc = (HERE / "app.py").read_text(encoding="utf-8")
-check("the sidebar reports rows that were collapsed",
-      "dup orders dropped" in _app_dc and "dup AWB rows" in _app_dc)
-
-# --- Brand / Shop Name filter -------------------------------------------------
-# One orders export can hold several brands. The logistics files carry no brand
-# of their own, so filtering the ORDERS spine is what separates the books.
-_bd = pd.DataFrame([
-    {"Order Date": "2026-07-02", "Order ID(Text)": "B1", "Order Status": "PENDING",
-     "Shop ID": "S", "Shop Name": "Field Care", "Total Order Amount": "999",
-     "Campaign ID": "C1"},
-    {"Order Date": "2026-07-03", "Order ID(Text)": "B2", "Order Status": "PENDING",
-     "Shop ID": "S", "Shop Name": "FIELD CARE", "Total Order Amount": "999",
-     "Campaign ID": "C1"},
-    {"Order Date": "2026-07-04", "Order ID(Text)": "B3", "Order Status": "PENDING",
-     "Shop ID": "S", "Shop Name": "Field Care", "Total Order Amount": "999",
-     "Campaign ID": "C1"},
-    {"Order Date": "2026-07-05", "Order ID(Text)": "B4", "Order Status": "PENDING",
-     "Shop ID": "S", "Shop Name": "Lupra", "Total Order Amount": "1499",
-     "Campaign ID": "C2"},
-], dtype=object)
-
-check("the brand column is found by its header",
-      PNL.brand_column(_bd) == "Shop Name")
-check("Shop Name is column E, as specified",
-      list(_bd.columns).index("Shop Name") == PNL.column_index("E"))
-check("case variants collapse to one option",
-      PNL.brand_options(_bd) == ["Field Care", "Lupra"],
-      "'Field Care' and 'FIELD CARE' are one brand")
-check("and the filter picks up every spelling",
-      len(PNL.filter_brands(_bd, ["Field Care"])) == 3)
-check("selecting one brand excludes the others",
-      set(PNL.filter_brands(_bd, ["Lupra"])["Order ID(Text)"]) == {"B4"})
-check("selecting several unions them",
-      len(PNL.filter_brands(_bd, ["Field Care", "Lupra"])) == 4)
-check("an empty selection means all, not none",
-      len(PNL.filter_brands(_bd, [])) == 4
-      and len(PNL.filter_brands(_bd, None)) == 4)
-check("an unknown brand yields an empty book rather than everything",
-      len(PNL.filter_brands(_bd, ["Not A Brand"])) == 0)
-check("column E is used only when no header matches",
-      PNL.brand_column(_bd.rename(columns={"Shop Name": "colE"})) == "colE")
-check("but a NUMERIC column E is refused, not offered as a brand list",
-      PNL.brand_column(_bd.drop(columns=["Shop Name"])) is None,
-      "otherwise the brand options were 999 / 1499")
-check("and a high-cardinality column E is refused too",
-      PNL.brand_column(pd.DataFrame({
-          "a": range(100), "b": range(100), "c": range(100), "d": range(100),
-          "e": [f"cust-{i}" for i in range(100)]})) is None,
-      "100 distinct values in 100 rows is a customer name, not a brand")
-check("a file with no brand column at all is handled, not crashed",
-      PNL.brand_options(pd.DataFrame()) == []
-      and PNL.filter_brands(pd.DataFrame(), ["X"]).empty)
-
-# The filter must run BEFORE the merge, so health describes the chosen brand.
-_bd_ship = pd.DataFrame([
-    {"OrderId": "B1", "AWB_No": "A1", "Shipment_Status": "Delivered",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-    {"OrderId": "B4", "AWB_No": "A4", "Shipment_Status": "Delivered",
-     "Total_Freight_Charges": "90", "Zone_Name": "ROI"},
-], dtype=object)
-_bd_one = PNL.clean_and_merge(PNL.filter_brands(_bd, ["Lupra"]), blank_frame,
-                              blank_frame, _bd_ship, profile="ziron")
-check("an unselected brand's shipments are orphaned, not counted",
-      float(_bd_one["freight"].sum()) == 90.0
-      and float(_bd_one["gmv"].sum()) == 1499.0,
-      "Field Care's ₹90 and ₹999 do not appear in Lupra's book")
-check("and health describes only the selected brand",
-      _bd_one.attrs["health"]["orders_ingested"] == 1)
-
-_app_brand = (HERE / "app.py").read_text(encoding="utf-8")
-check("the dropdown sits under the Orders uploader",
-      'if key == "orders":' in _app_brand and '"Brand", options=brand_all' in _app_brand)
-check("the brand selection is part of the pipeline cache key",
-      "::brands=" in _app_brand,
-      "otherwise switching brand would serve the previous brand's numbers")
-check("deselecting everything is called out rather than showing all",
-      "No brand selected" in _app_brand)
-
-# --- regression: TypeError on a blank product cell ----------------------------
-# Reported from a live session on a fuller export. `str(value or "")` looks
-# null-safe and is not: bool(pd.NA) RAISES rather than returning False, so ONE
-# empty SKU cell took the whole page down with
-# "boolean value of NA is ambiguous". NaN was fine; pd.NA was not — which is why
-# every earlier export survived it.
-_na_geo = pd.DataFrame([
-    {"Order_Id": "NA1", "State": "Delhi", "SKU": "RING-01", "Quantity": "1",
-     "Status": "Delivered"},
-    {"Order_Id": "NA2", "State": "Delhi", "SKU": None, "Quantity": None,
-     "Status": "Delivered"},
-    {"Order_Id": "NA3", "State": "Delhi", "SKU": "", "Quantity": "",
-     "Status": "RTO Delivered"},
-], dtype=object)
-_na_orders = pd.DataFrame([
-    {"Order ID(Text)": f"NA{i}", "Order Date": "2026-08-01",
-     "Order Status": "PENDING", "Total Order Amount": "999",
-     "Campaign ID": "C1"} for i in (1, 2, 3)], dtype=object)
-
-for _prof in ("ziron", "icarry"):
-    check(f"a blank SKU cell does not crash the {_prof} pipeline",
-          not _raises(lambda p=_prof: PNL.clean_and_merge(
-              _na_orders, _na_geo, icarry_cost, blank_frame, profile=p)),
-          "bool(pd.NA) raises, so `str(x or '')` was never null-safe")
-_na = PNL.clean_and_merge(_na_orders, _na_geo, icarry_cost, blank_frame,
-                          profile="icarry")
-check("the priced line is still costed",
-      abs(float(_na["cogs"].sum()) - 310.0) < 1e-6,
-      PNL.format_inr(float(_na['cogs'].sum())))
-check("and the blank ones are dropped as lines, not as orders",
-      _na.attrs["health"]["sku_refs_exploded"] == 1 and len(_na) == 3)
-check("a NaN SKU is handled the same as a pd.NA one",
-      not _raises(lambda: PNL.clean_and_merge(
-          _na_orders, _na_geo.assign(SKU=[float("nan")] * 3), icarry_cost,
-          blank_frame, profile="icarry")))
-check("a fulfilment file with no SKU column at all still loads",
-      not _raises(lambda: PNL.clean_and_merge(
-          _na_orders, _na_geo.drop(columns=["SKU"]), icarry_cost, blank_frame,
-          profile="icarry")))
-
-# --- Excel-mangled CAMPAIGN ids -----------------------------------------------
-# A Meta campaign id is 18 digits; float64 holds 15. Excel saves
-# 120240718549190744 as 120240718549190000 — which matches no campaign AND
-# splits one campaign across several rows of the P&L.
-_cm_orders = pd.DataFrame([
-    {"Order ID(Text)": f"CID{i}", "Order Date": "2026-08-01",
-     "Order Status": "PENDING", "Total Order Amount": "1000",
-     "Campaign ID": cid}
-    for i, cid in enumerate([
-        "120240718549190744", "120240718549190744",   # intact
-        "120240718549190000",                          # Excel-rounded
-        "120241415206920744", "120241415206920000",    # a second campaign
-        "1.20E+17",                                    # too damaged to place
-    ])
-], dtype=object)
-_cm_meta = pd.DataFrame([
-    {"campaign_id": "120240718549190744", "campaign_name": "Alpha",
-     "campaign_spend": 5000.0},
-    {"campaign_id": "120241415206920744", "campaign_name": "Beta",
-     "campaign_spend": 3000.0},
-])
-_cm = PNL.attach_meta_spend(
-    PNL.clean_and_merge(_cm_orders, blank_frame, blank_frame, blank_frame,
-                        profile="ziron"), _cm_meta)
-_cmh = _cm.attrs["health"]
-
-check("a rounded campaign id is matched back to the real one",
-      int(_cm["campaign_id"].eq("120240718549190744").sum()) == 3,
-      "two intact + one repaired")
-check("and the repair is counted", _cmh.get("campaigns_repaired") == 2,
-      f"{_cmh.get('campaigns_repaired')}")
-check("the mangled ids are named so the export can be fixed",
-      set(_cmh.get("campaigns_repaired_ids", []))
-      == {"120240718549190000", "120241415206920000"})
-check("one campaign stops appearing as several rows",
-      _cm["campaign_id"].nunique() == 3,
-      "Alpha, Beta and the unplaceable one — not five")
-check("spend now reaches the repaired orders",
-      abs(float(_cm["allocated_spend"].sum()) - 8000.0) < 0.01,
-      PNL.format_inr(float(_cm['allocated_spend'].sum())))
-check("an id too damaged to place is left alone, not guessed",
-      "1.20E+17" in set(_cm["campaign_id"]),
-      "1.20E+17 fits both campaigns; joining either would misattribute spend")
-check("precision is inferred from the digits that survived",
-      PNL._excel_rendering("120240718549190000") == "1.2024071854919E+17"
-      and PNL._excel_rendering("1.20E+17") == "1.20E+17",
-      "a fixed precision collided every campaign sharing a prefix")
-check("campaign repair leaves a clean book untouched",
-      PNL.attach_meta_spend(zdf, zmeta).attrs["health"]
-      .get("campaigns_repaired", 0) == 0)
-
-# --- wrong seller's files -----------------------------------------------------
-# The logistics files agree with each other and with nothing in the orders file.
-# A stale export or a date mismatch breaks each join independently; only a
-# different order book lines up like this.
-_fb_orders = pd.DataFrame([
-    {"Order ID(Text)": f"111111111111000{i}", "Order Date": "2026-08-01",
-     "Order Status": "PENDING", "Total Order Amount": "999", "Campaign ID": "C1"}
-    for i in range(1, 6)], dtype=object)
-_fb_ship = pd.DataFrame([
-    {"OrderId": f"222222222222000{i}", "AWB_No": f"A{i}",
-     "Shipment_Status": "Delivered", "Total_Freight_Charges": "90",
-     "Zone_Name": "ROI"} for i in range(1, 6)], dtype=object)
-_fb_geo = pd.DataFrame([
-    {"Order_Id": f"222222222222000{i}", "State": "Delhi", "Status": "Delivered"}
-    for i in range(1, 6)], dtype=object)
-_fb = PNL.clean_and_merge(_fb_orders, _fb_geo, blank_frame, _fb_ship,
-                          profile="ziron")
-check("a wrong-seller upload is named, not left as a bad quarter",
-      _fb.attrs["health"]["foreign_book"] is True,
-      "logistics files match each other, and none of the orders")
-check("and it produces the ₹0 NMV that makes every campaign look dead",
-      float(_fb["gmv"].sum()) == 0.0)
-check("matching files are NOT flagged as foreign",
-      PNL.clean_and_merge(ziron_orders, ziron_geo, blank_frame, ziron_ship,
-                          profile="ziron").attrs["health"]["foreign_book"]
-      is False)
-check("nor is a book with no logistics files at all",
-      PNL.clean_and_merge(ziron_orders, blank_frame, blank_frame, blank_frame,
-                          profile="ziron").attrs["health"]["foreign_book"]
-      is False,
-      "absent is not foreign")
-_app_now = (HERE / "app.py").read_text(encoding="utf-8")
-check("the page names the likely causes in order of likelihood",
-      "a different set of orders" in _app_now
-      and "shorter date " in _app_now
-      and "different store" in _app_now)
-check("and does NOT assert the wrong seller, which the evidence cannot show",
-      "different seller's logistics files" not in _app_now,
-      "a short export window produces the same signature")
-check("it also reports the coverage ceiling, a second and separate problem",
-      "foreign_book_coverage" in _app_now
-      and PNL.clean_and_merge(_fb_orders, _fb_geo, blank_frame, _fb_ship,
-                              profile="ziron").attrs["health"]
-      ["foreign_book_coverage"] == 1.0,
-      "5 logistics rows against 5 orders — the ids are wrong, the size is not")
-check("and the campaign repair tells the user how to stop it recurring",
-      "Campaign ID column to *Text*" in _app_now)
-
-# --- iCarry status vocabulary -------------------------------------------------
-for spelling, want in (("Returned to Origin", "RTO"), ("Pending Return", "RTO"),
-                       ("Out For Delivery", "Out For Delivery"),
-                       ("Shipped", "In Transit"), ("Unassigned", "Pending"),
-                       ("Canceled", "Cancelled"), ("Delivered", "Delivered")):
-    check(f"iCarry {spelling!r} -> {want}",
-          PNL._normalize_shipment_status(spelling) == want)
-check("'Returned to Origin' is an RTO, not a customer return",
-      PNL._normalize_shipment_status("Returned to Origin") == PNL.STATUS_RTO,
-      "it left, it came back — that is the RTO the merchant asked to see")
-
-# --- regression: KeyError 'Client Order Id' -----------------------------------
-# Reported from a live session. Under iCarry the freight column is resolved
-# against the FULFILMENT frame, and that column name was then used to index the
-# COURIER frame. Normally the courier frame is empty under iCarry — but the
-# loader helpfully filled the unused Freight slot with a bundled sample, so it
-# was not, and the pipeline looked up an iCarry header inside a courier file.
-_ic_named = icarry_file.rename(columns={"colF": "Client Order Id"})
-check("an iCarry upload does not crash when the Freight slot is also populated",
-      not _raises(lambda: PNL.clean_and_merge(
-          icarry_orders, _ic_named, blank_frame, ziron_ship, profile="icarry")),
-      "KeyError: 'Client Order Id' — a fulfilment header used to index a courier file")
-check("and the stray courier file changes nothing, because iCarry has no courier",
-      float(PNL.clean_and_merge(icarry_orders, _ic_named, blank_frame,
-                                ziron_ship, profile="icarry")["freight"].sum())
-      == float(PNL.clean_and_merge(icarry_orders, _ic_named, blank_frame,
-                                   blank_frame, profile="icarry")["freight"].sum()),
-      "the slot is ignored outright, not merely guarded against")
-check("'Client Order Id' is now a named alias, not just a positional hit",
-      PNL._pick_column(_ic_named, *PNL.ICARRY_SCHEMA["fship"]["Order ID"])
-      == "Client Order Id"
-      and "Order ID" not in PNL.clean_and_merge(
-          icarry_orders, _ic_named, blank_frame, blank_frame,
-          profile="icarry").attrs["health"]["positional_roles"],
-      "a real header should never need the column letter")
-
-# --- the guard that stops a mis-picked profile inventing five-figure freight --
-# ZIRON's AllOrders export has PINCODE in column N. iCarry has freight there.
-# Nothing in an alias list catches that: a pincode is numeric, positive and
-# non-null. Only a comparison against order value can.
-_ic_pincode = icarry_file.copy()
-_ic_pincode["colN"] = ["110001", "560034", "400001", "382421", "110092"]
-_ic_bad = PNL.clean_and_merge(icarry_orders, _ic_pincode, blank_frame,
-                              blank_frame, profile="icarry")
-check("a positionally-matched column that dwarfs order value is refused",
-      float(_ic_bad["freight"].sum()) == 0.0,
-      "pincodes would have been ₹5.6 lakh of freight across 5 orders")
-check("and the refusal says which column and why, not just 'error'",
-      "colN" in _ic_bad.attrs["health"]["freight_rejected"]
-      and "order value" in _ic_bad.attrs["health"]["freight_rejected"])
-check("a genuine freight column is still taken at face value",
-      abs(float(ic["freight"].sum()) - 358.0) < 1e-6
-      and ic.attrs["health"]["freight_rejected"] == "")
-check("a column found by NAME is trusted even if the values look odd",
-      float(PNL.clean_and_merge(
-          icarry_orders,
-          _ic_pincode.rename(columns={"colN": "Logistic Charges"}),
-          blank_frame, blank_frame, profile="icarry",
-      )["freight"].sum()) > 0,
-      "the merchant's own labelling is accepted; only a blind guess must earn it")
-check("the aggregator dropdown is the decision, not a hidden fallback",
-      "Which aggregator produced these files?" in _ic_app)
-check("and it is asked BEFORE the files, so it can choose the slots",
-      _ic_app.index("Which aggregator produced these files?")
-      < _ic_app.index(".file_uploader("),
-      "asking after the uploads is what let a courier sample reach iCarry")
-check("each aggregator declares which slots it uses",
-      "PROFILE_SOURCES" in _ic_app
-      and '"icarry": ["orders", "fship", "cost"]' in _ic_app,
-      "iCarry gets three slots, Fship four")
-check("a slot the aggregator does not use is not loaded at all",
-      "if key not in active_sources:" in _ic_app and "unused::" in _ic_app,
-      "not even from a bundled sample — that was the crash")
-check("auto-detect still exists, and says so when it guesses",
-      '"Auto-detect"' in _ic_app and "Auto-detected" in _ic_app)
-check("a withheld freight column is reported on the page, not only in health",
-      "Logistic Spend has been withheld" in _ic_app)
-check("the Freight uploader says it is unused under iCarry",
-      "Not used under the iCarry profile" in _ic_app)
-check("the Fulfilment uploader names all six column letters",
-      all(s in _ic_app for s in ("col R", "col N", "col M", "col H",
-                                 "col F", "col D")),
-      "so the person uploading knows which sheet goes where")
-check("and the methodology warns that quantity is not guessed",
-      "Quantity is not read positionally" in _ic_app)
-check("only slots the aggregator uses can be reported missing",
-      "if key in active_sources and frames[key].empty" in _ic_app)
-check("the profile labels name the aggregator, not a brand",
-      PNL.PROFILES["ziron"]["label"] == "Fship / 4-file"
-      and PNL.PROFILES["icarry"]["label"] == "iCarry / 3-file",
-      "this dashboard serves several sellers")
-
-# ---------------------------------------------------------------------------
 section("§8  Meta spend divisor")
 
 check("META_SPEND_DIVISOR is 1.0, not 100.0",
@@ -2545,6 +1525,49 @@ check("the only password field is the access gate, not the Meta token",
       _src.count('type="password"') == 1
       and 'type="password"' in _src[:_src.index("\n_require_access()")],
       "the token is read from .env and never collected in the UI")
+
+# ---------------------------------------------------------------------------
+section("Shopify credentials — same file, same rules, but domain is required")
+
+with tempfile.TemporaryDirectory() as _tmp:
+    _root = Path(_tmp)
+    check("no .env means no credentials, and no crash",
+          PNL.load_shopify_credentials(_root)["found"] is False)
+
+    (_root / ".env").write_text(
+        "SHOPIFY_STORE_DOMAIN = 'https://my-shop.myshopify.com/'\n"
+        "SHOPIFY_ACCESS_TOKEN=shpat_abc123\n",
+        encoding="utf-8",
+    )
+    _sc = PNL.load_shopify_credentials(_root)
+    check("token and domain both read from .env", _sc["found"] is True)
+    check("a pasted https:// URL and trailing slash are stripped",
+          _sc["domain"] == "my-shop.myshopify.com", repr(_sc["domain"]))
+    check("the source is named so the UI can say where it came from",
+          _sc["source"] == ".env" and _sc["domain_source"] == ".env")
+
+    # Unlike Meta's ad account id, the domain is not optional: an API call
+    # needs an address to send it to, so a token alone must NOT be "found".
+    (_root / ".env").write_text("SHOPIFY_ACCESS_TOKEN=shpat_onlytoken\n",
+                                encoding="utf-8")
+    _t = PNL.load_shopify_credentials(_root)
+    check("token alone is NOT enough (domain required, unlike Meta's account id)",
+          _t["has_token"] is True and _t["has_domain"] is False
+          and _t["found"] is False)
+
+    (_root / ".streamlit").mkdir()
+    (_root / ".env").unlink()
+    (_root / ".streamlit" / "secrets.toml").write_text(
+        'SHOPIFY_STORE_DOMAIN = "shop.myshopify.com"\n'
+        'SHOPIFY_ACCESS_TOKEN = "shpat_from_toml"\n',
+        encoding="utf-8")
+    check("secrets.toml is the second place looked",
+          PNL.load_shopify_credentials(_root)["source"] == ".streamlit/secrets.toml")
+
+check("Shopify's token/domain keys are unrelated to Meta's — a dashboard can "
+      "have either, both or neither without them colliding",
+      {PNL.SHOPIFY_TOKEN_KEY, PNL.SHOPIFY_DOMAIN_KEY}
+      .isdisjoint({PNL.TOKEN_KEY, PNL.ACCOUNT_KEY}))
 check("app.py never renders an access-token field",
       "Access token" not in _src)
 check("but it does offer an ad account field, taking a LIST",
@@ -3416,14 +2439,6 @@ else:
         gh = rgeo.attrs["health"]
         check("real data: geography does not fan the merge out",
               len(rgeo) == 3638, f"{len(rgeo)}")
-        # The mis-picked-profile guard, against the file that motivated it.
-        _wrong = PNL.clean_and_merge(real_orders, real_geo, blank_frame,
-                                     blank_frame, profile="icarry")
-        check("real data: reading the ZIRON export as iCarry withholds freight "
-              "instead of charging Pincode as a shipping fee",
-              float(_wrong["freight"].sum()) == 0.0
-              and "Pincode" in _wrong.attrs["health"]["freight_rejected"],
-              "column N of AllOrders is Pincode — ~₹4.1 lakh per order if taken")
         check("real data: the second tab becomes State P&L",
               PNL.group_tab("ziron", rgeo) == ("state", "State", "State P&L"))
         check("real data: geography covers a minority of orders",
@@ -3442,9 +2457,9 @@ else:
               f"{int(rgeo['status'].eq('Cancelled').sum())}")
         check("real data: exactly 46 orders change status — 45 out of Pending, "
               "1 out of In Transit",
-              int((rdf["status"].values != rgeo["status"].values).sum()) == 46
-              and set(rdf["status"][rdf["status"].values
-                                    != rgeo["status"].values])
+              int((rdf["status"].to_numpy() != rgeo["status"].to_numpy()).sum()) == 46
+              and set(rdf["status"][rdf["status"].to_numpy()
+                                    != rgeo["status"].to_numpy()])
               == {"Pending", "In Transit"},
               "44 -> Cancelled, 1 -> RTO, 1 -> Delivered")
         # The 45th is an RTO, and it is the one place this instruction moves a

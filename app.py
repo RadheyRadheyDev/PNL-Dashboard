@@ -64,9 +64,9 @@ def _full_width(widget) -> dict:
 
 SOURCES = [
     ("orders",   "smartbiz_orders.csv", "Orders",     "Order ID, Order Date, Campaign ID, Payment Mode"),
-    ("fship",    "fship_status.csv",    "Fulfilment", "Order ID, SKU, Qty, Status, City, State. Under Fship this supplies geography, product identity and cancellations — order value is never read from it. Under iCarry this is the ONLY shipment file: status (col R), freight (col N), order value (col M), SKU (col H), order id (col F), state (col D) all come from here and the Freight slot stays empty."),
+    ("fship",    "fship_status.csv",    "Fulfilment", "Order ID, SKU, Qty, Status, City, State. Under Fship this supplies geography, product identity and cancellations — order value is never read from it. Under Shiprocket this is the Shiprocket export: status, geography, SKU and freight (Freight Total Amount + COD Charges + WhatsApp Tracking Charges/Tax) all at once — order value and campaign id still come from the Orders slot."),
     ("cost",     "sku_cost_price.csv",  "SKU costs",  "SKU, Cost Price"),
-    ("shipping", "shipping_rate.csv",   "Freight",    "OrderId, Charge_Type, Total_Freight_Charges. Not used under the iCarry profile — that aggregator bills inside its fulfilment export, so leave this empty."),
+    ("shipping", "shipping_rate.csv",   "Freight",    "OrderId, Charge_Type, Total_Freight_Charges. Not used under the Shiprocket profile — that aggregator bills inside its fulfilment export, so leave this empty."),
 ]
 
 st.set_page_config(
@@ -348,7 +348,7 @@ _require_access()
 # Cached I/O and pipeline
 # ---------------------------------------------------------------------------
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
 def read_upload(payload: bytes, name: str) -> tuple[pd.DataFrame, str, str]:
     """
     Parse an uploaded file by content, not by extension.
@@ -364,7 +364,7 @@ def read_upload(payload: bytes, name: str) -> tuple[pd.DataFrame, str, str]:
         return pd.DataFrame(), "", str(exc)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8, ttl=3600)
 def read_bundled(filename: str, _mtime: float) -> tuple[pd.DataFrame, str, str]:
     """
     Load a source from disk — data/ziron/ first, then data/.
@@ -383,12 +383,13 @@ def read_bundled(filename: str, _mtime: float) -> tuple[pd.DataFrame, str, str]:
         return pd.DataFrame(), "", str(exc)
 
 
-@st.cache_data(show_spinner="Running the 5-stage pipeline…")
+@st.cache_data(show_spinner="Running the 5-stage pipeline…", max_entries=4, ttl=1800)
 def run_pipeline(
     orders_key: bytes | str,
     fship_key: bytes | str,
     cost_key: bytes | str,
     shipping_key: bytes | str,
+    campaign_key: bytes | str,
     profile: str,
     shipping_scope: str,
     _frames: dict,
@@ -405,6 +406,7 @@ def run_pipeline(
     return PNL.clean_and_merge(
         _frames["orders"], _frames["fship"], _frames["cost"], _frames["shipping"],
         profile=profile, shipping_scope=shipping_scope,
+        campaign_df=_frames.get("campaign"),
     )
 
 
@@ -412,7 +414,7 @@ def run_pipeline(
 # net of tax and the P&L wants the billed figure, so changing the rate changes
 # every spend number on the page — a cached response from the old rate would be
 # silently wrong in exactly the way that is hardest to notice.
-@st.cache_data(ttl=3600, show_spinner="Calling the Meta Graph API…")
+@st.cache_data(ttl=3600, max_entries=16, show_spinner="Calling the Meta Graph API…")
 def fetch_meta_cached(token: str, accounts: tuple[str, ...], since: str | None,
                       until: str | None, gst_rate: float) -> pd.DataFrame | None:
     """Campaign name and spend, summed across every ad account supplied."""
@@ -421,7 +423,7 @@ def fetch_meta_cached(token: str, accounts: tuple[str, ...], since: str | None,
                                           gst_rate=gst_rate)
 
 
-@st.cache_data(ttl=3600, show_spinner="Fetching spend by region…")
+@st.cache_data(ttl=3600, max_entries=16, show_spinner="Fetching spend by region…")
 def fetch_regions_cached(token: str, accounts: tuple[str, ...],
                          since: str | None, until: str | None,
                          gst_rate: float) -> pd.DataFrame | None:
@@ -429,6 +431,17 @@ def fetch_regions_cached(token: str, accounts: tuple[str, ...],
     return PNL.fetch_meta_regions_multi(token, accounts, since=since,
                                         until=until, date_preset="maximum",
                                         gst_rate=gst_rate)
+
+
+# Shorter TTL than Meta's: this feeds the Orders slot itself, not a
+# supplementary spend number, so a stale hour matters more here. Still
+# cached — the "Fetch orders from Shopify" button is what forces a real call,
+# an unrelated widget elsewhere in the sidebar should not.
+@st.cache_data(ttl=600, max_entries=16, show_spinner="Fetching orders from Shopify…")
+def fetch_shopify_cached(domain: str, token: str, since: str | None,
+                         until: str | None) -> pd.DataFrame | None:
+    """One page-through of the Shopify Admin API, shaped like an orders export."""
+    return PNL.fetch_shopify_orders(domain, token, since=since, until=until)
 
 
 # ---------------------------------------------------------------------------
@@ -440,18 +453,27 @@ st.sidebar.title("Data sources")
 # The aggregator choice comes FIRST and decides which slots exist.
 #
 # It used to sit below the uploaders as an override on auto-detection, and that
-# ordering caused a real crash: an iCarry seller left the Freight slot empty,
-# the loader helpfully filled it with a bundled sample, and the pipeline then
-# looked up an iCarry column name inside a courier file. Asking which aggregator
-# produced the files before asking for the files removes the ambiguity at the
-# source instead of guarding against it downstream.
+# ordering caused a real crash: a seller left the Freight slot empty, the
+# loader helpfully filled it with a bundled sample, and the pipeline then
+# looked up the wrong aggregator's column name inside a courier file. Asking
+# which aggregator produced the files before asking for the files removes the
+# ambiguity at the source instead of guarding against it downstream.
 #
 # This tool serves several sellers on different aggregators, so the label names
 # the AGGREGATOR, never a brand.
 PROFILE_SOURCES = {
-    "sample": ["orders", "fship", "cost", "shipping"],
-    "ziron":  ["orders", "fship", "cost", "shipping"],
-    "icarry": ["orders", "fship", "cost"],
+    "ziron":   ["orders", "fship", "cost", "shipping"],
+    # Same four files as Fship. The UTM campaign report that could carry
+    # attribution for a raw native Shopify export (which has no campaign id
+    # column of its own) is deliberately not offered here — every Shopify
+    # order reads Organic without it. See PNL.fetch_shopify_orders /
+    # _shopify_campaigns in PNL.py if that capability is ever wanted back;
+    # the engine still accepts a campaign_df, this UI just never passes one.
+    "shopify": ["orders", "fship", "cost", "shipping"],
+    # Same orders export as Fship (Smartbiz); the Shiprocket export fills
+    # the Fulfilment slot — status, geography, SKU and freight all in one
+    # sheet, so there is no Freight slot.
+    "shiprocket": ["orders", "fship", "cost"],
 }
 
 _profile_choices = [PNL.PROFILES[p]["label"] for p in PNL.PROFILES] + ["Auto-detect"]
@@ -461,9 +483,9 @@ _picked = st.sidebar.selectbox(
     index=_profile_choices.index(PNL.PROFILES["ziron"]["label"]),
     help="This decides which files are asked for and how every column is read. "
          "Fship splits fulfilment and courier billing across two exports; "
-         "iCarry puts both in one. Auto-detect guesses from the headers and can "
-         "be wrong when an export ships unhelpful ones — pick the aggregator "
-         "outright if you know it.",
+         "Shiprocket puts both in one. Auto-detect guesses from the headers "
+         "and can be wrong when an export ships unhelpful ones — pick the "
+         "aggregator outright if you know it.",
 )
 if _picked == "Auto-detect":
     profile = None          # decided below, once every slot has been read
@@ -491,6 +513,85 @@ source_notes: dict[str, str] = {}
 read_errors: dict[str, str] = {}
 source_uploaded: set[str] = set()
 source_live: set[str] = set()
+source_api: set[str] = set()
+
+# --- Shopify live orders -----------------------------------------------
+# Only the "orders" slot can be filled this way, and only under the shopify
+# profile — Fship still supplies fulfilment, freight and SKU costs the same
+# as ever. This has to run BEFORE the SOURCES loop below: shopify_orders_live
+# is read when that loop reaches the "orders" slot, in the same pass.
+shopify_creds = PNL.load_shopify_credentials(Path(__file__).resolve().parent)
+shopify_orders_live: pd.DataFrame | None = None
+_since_s = _until_s = None
+if profile == "shopify":
+    with st.sidebar.expander(
+        "Fetch Orders from Shopify (instead of uploading)",
+        expanded=not shopify_creds["found"],
+    ):
+        if not shopify_creds["has_token"] or not shopify_creds["has_domain"]:
+            st.error(
+                f"**No Shopify credentials found.** Add to `{PNL.ENV_FILENAME}` "
+                f"next to `app.py`:\n\n"
+                f"```\n{PNL.SHOPIFY_DOMAIN_KEY}=your-store.myshopify.com\n"
+                f"{PNL.SHOPIFY_TOKEN_KEY}=shpat_xxxxxxxxxxxxxxxx\n```\n\n"
+                "Generate the token in Shopify Admin → Settings → Apps and "
+                "sales channels → Develop apps → (your app) → API "
+                "credentials → **Admin API access token** (not the Client ID "
+                "/ Secret — those are for a different, OAuth-based flow), "
+                "with `read_orders` access. The file is gitignored and is "
+                "only ever read, never written or shown on this page.",
+                icon="🔑",
+            )
+            st.caption(
+                "Without this, upload a Shopify orders export CSV in the "
+                "Orders slot below instead — everything downstream works the "
+                "same either way."
+            )
+        else:
+            st.caption(f"Connected to `{shopify_creds['domain']}` "
+                      f"(token from `{shopify_creds['source']}`).")
+            # A day-count preset, not a second date-range picker — the app's
+            # only such widget is the Order date range below, and it stays
+            # that way (see the "one date basis" tests). A preset is also
+            # the more honest control here: a custom app without the
+            # `read_all_orders` scope cannot see past 60 days no matter what
+            # is asked for, so offering an arbitrary start date would let
+            # someone pick a range Shopify silently will not honour.
+            _shopify_window = st.selectbox(
+                "How far back",
+                ["Last 30 days", "Last 60 days", "Last 90 days",
+                 "Everything the token can see"],
+                index=1,
+                key="shopify_window",
+                help="A custom app without the read_all_orders scope only "
+                     "sees the last 60 days regardless of what is picked "
+                     "here — that is Shopify's limit, not this dashboard's.",
+            )
+            _window_days = {"Last 30 days": 30, "Last 60 days": 60,
+                            "Last 90 days": 90}.get(_shopify_window)
+            _since_s = (str(pd.Timestamp.now(tz="UTC").normalize()
+                            - pd.Timedelta(days=_window_days))
+                       if _window_days else None)
+            _until_s = None
+            if st.button("Fetch orders from Shopify", **_full_width(st.button)):
+                fetch_shopify_cached.clear()
+            shopify_orders_live = fetch_shopify_cached(
+                shopify_creds["domain"], shopify_creds["token"],
+                _since_s, _until_s,
+            )
+            _shopify_err = (None if shopify_orders_live is None
+                           else shopify_orders_live.attrs.get("error"))
+            if shopify_orders_live is not None and not shopify_orders_live.empty:
+                st.success(
+                    f"Live · {len(shopify_orders_live)} orders fetched",
+                    icon="✅",
+                )
+            elif _shopify_err:
+                st.warning(f"Shopify fetch failed: {_shopify_err}", icon="⚠️")
+            st.caption(
+                "Uploading a file in the Orders slot below always takes "
+                "priority over this."
+            )
 
 # Four uploaders, each with a help icon, a dropzone and a size caption, is about
 # 600px of sidebar spent on a control most sessions never touch — files in
@@ -500,8 +601,8 @@ _uploads = st.sidebar.expander("Data files — upload or replace", expanded=Fals
 
 for key, filename, label, headers in SOURCES:
     # A slot this aggregator does not use is not rendered AND not loaded — not
-    # even from a bundled sample. Silently filling an unused slot is what let a
-    # courier file reach an iCarry pipeline in the first place.
+    # even from a bundled sample. Silently filling an unused slot is what once
+    # let a courier file reach the wrong aggregator's pipeline.
     if key not in active_sources:
         frames[key], keys[key] = pd.DataFrame(), f"unused::{key}"
         source_labels[key] = "not used by this aggregator"
@@ -521,6 +622,18 @@ for key, filename, label, headers in SOURCES:
         frames[key], keys[key] = frame, payload
         source_labels[key] = f"uploaded · {uploaded.name}"
         source_uploaded.add(key)
+    elif (key == "orders" and shopify_orders_live is not None
+          and not shopify_orders_live.empty):
+        # Second priority, after an upload and before the bundled/live-disk
+        # sample — matches the existing precedence (an upload always wins,
+        # it is the explicit, current-session choice) while still beating a
+        # sample or a stale file left in ziron/ from a previous seller.
+        frame, error = shopify_orders_live, None
+        note = f"fetched live from Shopify · {_since_s or 'earliest'} to {_until_s or 'now'}"
+        frames[key] = frame
+        keys[key] = f"shopify-api::{shopify_creds['domain']}::{_since_s}::{_until_s}"
+        source_labels[key] = f"Shopify API · {len(frame)} orders"
+        source_api.add(key)
     else:
         _path = _source_path(filename)
         _mtime = _path.stat().st_mtime if _path.exists() else 0.0
@@ -571,6 +684,43 @@ for key, filename, label, headers in SOURCES:
                 "No “Shop Name” column in this export — brand filter off."
             )
 
+        # --- Shipping partner, same mechanism as Brand -------------------
+        # One Shop can split shipments across several couriers — a brand
+        # filtered to one Shop still mixes confirmed Shiprocket shipments
+        # with orders Smartbiz never assigned a courier to at all, and the
+        # "not in the fulfilment file" rule reads both as Cancelled. This
+        # scopes the orders spine before that rule ever runs.
+        partner_all = PNL.shipping_partner_options(frames["orders"])
+        if partner_all:
+            partners = st.sidebar.multiselect(
+                "Shipping partner", options=partner_all, default=partner_all,
+                help="From “Shipping Partner” in the orders export. Scope to "
+                     "one courier when a Shop splits its shipments across "
+                     "several — otherwise an order with a different (or no) "
+                     "courier recorded reads as Cancelled for lack of a "
+                     "matching fulfilment row. "
+                     f"“{PNL.SHIPPING_PARTNER_UNASSIGNED}” is every order "
+                     "with no courier recorded at all.",
+            )
+            if partners and len(partners) < len(partner_all):
+                _before = len(frames["orders"])
+                frames["orders"] = PNL.filter_shipping_partner(
+                    frames["orders"], partners
+                )
+                keys["orders"] = (f"{keys['orders']}::partners="
+                                  f"{'|'.join(sorted(partners))}")
+                st.sidebar.caption(
+                    f"**{', '.join(partners)}** — {len(frames['orders']):,} "
+                    f"of {_before:,} orders."
+                )
+            elif not partners:
+                st.sidebar.warning(
+                    "No shipping partner selected, so no orders are in "
+                    "scope. Pick at least one.", icon="🚚",
+                )
+                frames["orders"] = frames["orders"].iloc[0:0]
+                keys["orders"] = f"{keys['orders']}::partners=none"
+
 for key, _, label, _ in SOURCES:
     if key in read_errors:
         st.sidebar.error(f"**{label}** could not be read\n\n{read_errors[key]}", icon="🚫")
@@ -587,7 +737,8 @@ if missing:
 
 _sample_only = [label for (key, _, label, _) in SOURCES
                 if key in active_sources
-                and key not in source_live and key not in source_uploaded]
+                and key not in source_live and key not in source_uploaded
+                and key not in source_api]
 if _sample_only:
     st.sidebar.info(
         "Still on the bundled **sample** for: " + ", ".join(_sample_only)
@@ -603,6 +754,7 @@ with st.sidebar.expander("Active sources", expanded=bool(read_errors)):
             continue
         note = source_notes.get(key) or "unreadable"
         _tag = ("uploaded" if key in source_uploaded
+                else "Shopify API" if key in source_api
                 else "your data" if key in source_live else "SAMPLE")
         st.markdown(
             f"**{label}** — `{_tag}` {source_labels[key]}  \n"
@@ -617,8 +769,9 @@ if profile is None:
     profile = detected
     st.sidebar.info(
         f"Auto-detected **{PNL.PROFILES[profile]['label']}** from the column "
-        "headers. Detection cannot always separate Fship from iCarry — if this "
-        "is wrong, pick the aggregator at the top of the sidebar.",
+        "headers. Detection can still be wrong when an export ships unhelpful "
+        "headers — if this is wrong, pick the aggregator at the top of the "
+        "sidebar.",
         icon="🔎",
     )
 elif profile != detected:
@@ -642,6 +795,7 @@ schema = PNL.diagnose_sources(frames, profile)
 
 order_df = run_pipeline(
     keys["orders"], keys["fship"], keys["cost"], keys["shipping"],
+    keys.get("campaign", "unused::campaign"),
     profile, shipping_scope, frames,
 )
 health = order_df.attrs.get("health", {})
@@ -912,6 +1066,11 @@ elif creds["has_token"]:
 
 region_spend = PNL.region_spend_map(region_df)
 filtered = PNL.attach_meta_spend(filtered, meta_df)
+# attach_meta_spend folds campaign-repair/name-match counts into its own
+# attrs — picked up here so the banners below that read `health` (campaign
+# ids Excel damaged, campaigns matched by name) actually see them, instead
+# of the pre-attach snapshot that never carried those keys.
+health = filtered.attrs.get("health", health)
 
 
 # ---------------------------------------------------------------------------
@@ -949,6 +1108,13 @@ st.sidebar.markdown(
      if health.get("freight_rows_deduped") else ""}
     {("value from fship &nbsp;<b>" + f"{health['tov_from_fulfilment']:,}" + "</b><br>")
      if health.get("tov_from_fulfilment") else ""}
+    {("shopify join &nbsp;&nbsp;&nbsp;&nbsp;<b>" + str(health["shopify_join_column"])
+      + "</b> " + str(health.get("shopify_join_matches", {})) + "<br>")
+     if health.get("shopify_join_column") else ""}
+    {("shopify line rows &nbsp;<b>" + f"{health['shopify_line_item_rows']:,}"
+      + "</b> collapsed<br>") if health.get("shopify_line_item_rows") else ""}
+    {("utm campaigns &nbsp;&nbsp;&nbsp;<b>" + f"{health['shopify_campaigns_applied']:,}"
+      + "</b> orders<br>") if health.get("shopify_campaigns_applied") else ""}
     {("value disagrees &nbsp;&nbsp;<b>" + f"{health['tov_disagreements']:,}"
       + "</b> orders · <b>" + PNL.format_inr(health.get('tov_delta', 0.0))
       + "</b><br>")
@@ -1220,9 +1386,9 @@ if profile == "ziron":
             "were abandoned — but they hold the delivery rate down.",
         )
 elif _ingested and _unmatched / _ingested > 0.5:
-    # Sample profile: a schema that validates can still join to nothing. Mixing
-    # a real orders export with sample fulfilment data produces a page full of
-    # confident zeros, which is far more dangerous than a crash.
+    # A schema that validates can still join to nothing. Mixing a real orders
+    # export with fulfilment data from a different book produces a page full
+    # of confident zeros, which is far more dangerous than a crash.
     st.error(
         f"**{_unmatched:,} of {_ingested:,} orders ({_unmatched / _ingested:.0%}) "
         "have no matching fulfilment record.** Order IDs in the orders file are "
@@ -1262,6 +1428,22 @@ if _meta_ids and _camp_ids and not (_camp_ids & _meta_ids):
         "ran more than one account, add the others** — the field takes a list, "
         "one per line. Until it matches, the profit column means nothing.",
         icon="🔗",
+    )
+
+# Some Shopify-sourced orders exports populate Campaign ID with a readable
+# campaign NAME instead of Meta's numeric id. attach_meta_spend() falls back
+# to matching those against Meta's own campaign_name (case-insensitive) when
+# the id join misses — surfaced here so a page relying on that fallback says
+# so, the same way a repaired Excel-mangled id already does.
+if health.get("campaigns_matched_by_name"):
+    quality_note(
+        "🔧",
+        f"**{health['campaigns_matched_by_name']:,} orders had a campaign "
+        "NAME instead of an id in Campaign ID, and were matched to Meta by "
+        "name instead.** Case-insensitive, exact match only — a renamed "
+        "campaign on either side will miss. **Fix at source:** export the "
+        "Campaign ID column as Meta's numeric campaign id where possible, "
+        "it joins more reliably than a name.",
     )
 
 if profile == "ziron" and "fship" in source_uploaded:
@@ -1893,61 +2075,45 @@ zero spend everywhere.
         """
     )
 
-    if profile == "icarry":
+    if profile == "shiprocket":
         st.markdown(
             """
 ---
-### Under the iCarry profile, specifically
+### Under the Shiprocket profile, specifically
 
-**One file does two jobs.** Fship splits fulfilment and courier
-billing across two exports. iCarry puts both in one sheet, so the **Freight slot
-stays empty** — leaving it blank is the correct upload, not a missing file.
+**Same Orders file as Fship.** Order value, order date and campaign id all
+come from the Smartbiz export, exactly as they do under that profile — the
+Shiprocket export never overrules them. Without an Orders upload the
+Shiprocket sheet is read a second time as a fallback order spine (id, date,
+order value), but then there is no campaign id anywhere and every order
+reads Organic.
 
-**Where each column is read from.** This layout was specified by column letter,
-so the roles are addressed by position when the header does not identify them:
+**One row per order-LINE, not per order.** A multi-SKU order repeats its
+order-level fields (`Order Total`, `Freight Total Amount`, `COD Charges`) on
+every line it has. Order value and freight are collapsed with **max**, never
+summed, so a multi-line order's revenue and logistics are never double
+counted. `Product Quantity` is **summed**, so units are still counted
+correctly.
 
-| Column | Role |
-|---|---|
-| **D** | State — drives the State P&L tab |
-| **F** | Order ID — joins to the orders export |
-| **H** | SKU — what unblocks COGS |
-| **M** | Order value |
-| **N** | Logistic charges |
-| **R** | Order status |
+**Logistic Spend is four columns, not one.** `Freight Total Amount` + `COD
+Charges` + `WhatsApp Tracking Charges` + `WhatsApp Tracking Tax`, added
+together once before the pipeline ever reads a "Freight" column. `Shipping
+Charges` is deliberately left out — it is ₹0 on every row of the reference
+export.
 
-Headers are always tried first; letters are the fallback. Any role that had to
-be resolved by position is named in the sidebar health panel, so a column
-inserted upstream shows up as a shift rather than as quietly wrong numbers.
-**If you ever add or remove a column in this export, check that panel.**
+**Shipment Lost gets its own funnel column**, exactly as it already does
+under Fship: never delivered, never returned, but it keeps the freight
+already paid on it.
 
-**Quantity is not read positionally, on purpose.** No quantity column was
-specified, and a guessed one multiplies straight into COGS — unlike a guessed
-SKU, which simply fails to find a price and is reported. With no quantity
-column, each SKU in a cell counts as one unit, so a cell reading
-`RING-02, STUD-01` is two units. If this export does carry quantities, tell me
-the column and I will wire it; until then, orders of 2+ of the same item are
-undercosted.
+**Date filtering runs on the Orders export's `Order Date`**, same as every
+other profile. Without an Orders file, the fallback spine uses the
+Shiprocket sheet's `Channel Created At` — when the customer placed the
+order, matching the ad click — never `Shiprocket Created At`, which is when
+the order reached the courier and can run up to two days later.
 
-**Both this sheet and Fship's fulfilment export can confirm a delivery.**
-They report what the carrier told the aggregator — "Delivered", "RTO
-Delivered", "Returned to Origin" — rather than what someone typed at checkout,
-so they are shipment records and are believed. What is never believed is the
-Orders export's own `Order Status`: that is a workflow flag, often set once and
-never revisited, and it may assign any outcome except Delivered.
-
-**Order value still belongs to the orders export.** Column M fills in only where
-the orders export prices an order at nothing. Where both carry a figure and they
-disagree, the orders export wins and the disagreement is counted in the health
-panel rather than reconciled out of sight.
-
-**One row per order.** Freight is therefore taken once per order, not summed
-across rows — the opposite of Fship, where multiple rows are genuine shipment
-legs with genuine separate charges. If a duplicate order ever appears in this
-export it is counted in the health panel and its freight charged once.
-
-**Everything else is identical to Fship**: the same status vocabulary (`RTO
-Delivered` and `RTO In Transit` both → RTO), the same NMV/GMV split, the same
-freight-scope rule, the same blocked-COGS handling, the same margin ladder.
+**Order ID.** Four of the reference export's 135 order ids exceed 2⁵³ and are
+read as strings throughout, never as numbers — a float64 cannot hold every
+digit of a 16-digit id without rounding it.
 """)
 
     if profile == "ziron":
