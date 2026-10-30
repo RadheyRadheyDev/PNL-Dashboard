@@ -62,6 +62,40 @@ def _full_width(widget) -> dict:
         return {"use_container_width": True}
     return {}
 
+
+# --- KPI icon badges --------------------------------------------------------
+# Which icon and which tone a tile gets is decided here, in Python, from the
+# figure itself where that makes sense (Profit flips tone on its own sign) —
+# never guessed from DOM position in CSS. That is the same reasoning the
+# funnel/KPI CSS comments already give for not keying colour to a selector
+# index: a per-tile hook that silently points at the wrong tile once a tile
+# is added or reordered is worse than no hook at all.
+_ICON_COIN = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">'
+              '<circle cx="12" cy="12" r="8"/><path stroke-linecap="round" '
+              'd="M12 8v8M9.3 10.3c0-1 1-1.7 2.7-1.7s2.7.7 2.7 1.7-.9 1.4-2.7 1.7'
+              'c-1.8.3-2.7.7-2.7 1.7s.9 1.6 2.7 1.6 2.7-.7 2.7-1.6"/></svg>')
+_ICON_LAYERS = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">'
+                '<rect x="4.5" y="12.5" width="15" height="5" rx="1.5"/>'
+                '<rect x="6.5" y="6.5" width="11" height="5" rx="1.5"/></svg>')
+_ICON_TREND_UP = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+                   'stroke-linecap="round" stroke-linejoin="round">'
+                   '<path d="M4 16l5-6 4 3 7-9"/><path d="M15 4h5v5"/></svg>')
+_ICON_TREND_DOWN = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
+                     'stroke-linecap="round" stroke-linejoin="round">'
+                     '<path d="M4 8l5 6 4-3 7 9"/><path d="M15 20h5v-5"/></svg>')
+_ICON_TARGET = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">'
+                '<circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3.5"/>'
+                '<circle cx="12" cy="12" r=".6" fill="currentColor"/></svg>')
+
+
+def _kpi_icon(tone: str, svg: str) -> None:
+    """The small round badge above a KPI tile. `tone` is 'accent' | 'good' | 'bad'."""
+    st.markdown(
+        f'<div class="kpi-icon-row"><span class="kpi-icon tone-{tone}">{svg}</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
 SOURCES = [
     ("orders",   "smartbiz_orders.csv", "Orders",     "Order ID, Order Date, Campaign ID, Payment Mode"),
     ("fship",    "fship_status.csv",    "Fulfilment", "Order ID, SKU, Qty, Status, City, State. Under Fship this supplies geography, product identity and cancellations — order value is never read from it. Under Shiprocket this is the Shiprocket export: status, geography, SKU and freight (Freight Total Amount + COD Charges + WhatsApp Tracking Charges/Tax) all at once — order value and campaign id still come from the Orders slot."),
@@ -184,6 +218,28 @@ st.markdown(
          reach it but cannot give the caption the second line it needs, so the
          delta strings are kept short at the source instead. */
 
+      /* KPI icon badges — a reskin pass. Which icon and which tone a tile
+         gets is decided in Python (see _kpi_icon in app.py), never guessed
+         from DOM position in CSS — that is the exact trap the comment above
+         already called out for colour, and it applies just as much to icons. */
+      [data-testid="stVerticalBlockBorderWrapper"]:has(.kpi-icon) {
+        border: 1px solid var(--line); border-radius: 12px;
+        background: var(--wash); height: 100%;
+        box-shadow: 0 1px 2px rgba(20,25,45,.05), 0 1px 8px rgba(20,25,45,.03);
+      }
+      [data-testid="stVerticalBlockBorderWrapper"]:has(.kpi-icon) [data-testid="stMetric"] {
+        border: none; background: transparent; padding: 0 .9rem .7rem .9rem;
+      }
+      .kpi-icon-row { display: flex; margin: .6rem 0 0 .9rem; }
+      .kpi-icon {
+        width: 26px; height: 26px; border-radius: 50%; flex: none;
+        display: flex; align-items: center; justify-content: center;
+      }
+      .kpi-icon svg { width: 14px; height: 14px; }
+      .kpi-icon.tone-accent { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+      .kpi-icon.tone-good   { background: color-mix(in srgb, var(--good) 14%, transparent);   color: var(--good); }
+      .kpi-icon.tone-bad    { background: color-mix(in srgb, var(--bad) 14%, transparent);    color: var(--bad); }
+
       /* Funnel row — same numbers as the caption it replaces.
          Each card carries its stage hue in three places at three strengths:
          an 8% wash, a 40% edge, and the bar at full. The colour never has to
@@ -197,6 +253,7 @@ st.markdown(
         background: color-mix(in srgb, var(--hue) 8%, transparent);
         border-radius: 10px;
         padding: .5rem .7rem .55rem .7rem;
+        box-shadow: 0 1px 2px rgba(20,25,45,.05), 0 1px 8px rgba(20,25,45,.03);
       }
       .funnel-name {
         font-size: .68rem; letter-spacing: .05em; text-transform: uppercase;
@@ -654,9 +711,13 @@ for key, filename, label, headers in SOURCES:
     # files — which carry no brand of their own — follow automatically: an
     # unselected brand's orders are gone, and its shipments join to nothing.
     if key == "orders":
+        # Brand and Shipping partner side by side — same mechanism, same
+        # width budget halved, so the two selectors that scope the orders
+        # spine before anything else runs don't eat two full sidebar rows.
+        _brand_col, _partner_col = st.sidebar.columns(2)
         brand_all = PNL.brand_options(frames["orders"])
         if brand_all:
-            brands = st.sidebar.multiselect(
+            brands = _brand_col.multiselect(
                 "Brand", options=brand_all, default=brand_all,
                 help="From “Shop Name” in the orders export. Upload every "
                      "brand's orders together and pick one here; the whole "
@@ -680,8 +741,8 @@ for key, filename, label, headers in SOURCES:
                 frames["orders"] = frames["orders"].iloc[0:0]
                 keys["orders"] = f"{keys['orders']}::brands=none"
         elif not frames["orders"].empty:
-            st.sidebar.caption(
-                "No “Shop Name” column in this export — brand filter off."
+            _brand_col.caption(
+                "No “Shop Name” column — brand filter off."
             )
 
         # --- Shipping partner, same mechanism as Brand -------------------
@@ -692,7 +753,7 @@ for key, filename, label, headers in SOURCES:
         # scopes the orders spine before that rule ever runs.
         partner_all = PNL.shipping_partner_options(frames["orders"])
         if partner_all:
-            partners = st.sidebar.multiselect(
+            partners = _partner_col.multiselect(
                 "Shipping partner", options=partner_all, default=partner_all,
                 help="From “Shipping Partner” in the orders export. Scope to "
                      "one courier when a Shop splits its shipments across "
@@ -910,7 +971,6 @@ if chosen and len(chosen) != len(campaign_options):
 # ---------------------------------------------------------------------------
 
 st.sidebar.divider()
-st.sidebar.subheader("Meta Ads spend")
 
 # The TOKEN comes from .env and never from a form — it is a bearer credential,
 # and a form field puts it in browser autofill and in every screenshot of the
@@ -937,87 +997,94 @@ ad_account = ""
 # Defined before the branch so the no-token path can still describe the setting.
 gst_pct = PNL.META_GST_RATE * 100.0
 
-if not creds["has_token"]:
-    st.sidebar.error(
-        f"**No access token found.** Create a `{PNL.ENV_FILENAME}` file next to "
-        f"`app.py` containing one line:\n\n"
-        f"```\n{PNL.TOKEN_KEY}=your_token_here\n```\n\n"
-        "Use a System User token with `ads_read`. The file is gitignored and is "
-        "only ever read, never written — the token is never shown on this page.",
-        icon="🔑",
-    )
-    st.sidebar.caption(
-        "Marketing Spend, ROI and ROAS stay blank until this is set. Every "
-        "other number on the page is unaffected."
-    )
-else:
-    # Several accounts, not one. A seller can run two or three inside a month —
-    # an account gets restricted and the spend moves, or a media buyer runs
-    # their own. Reading only the first under-reports Marketing Spend and
-    # flatters every Profit figure on the page.
-    ad_account = st.sidebar.text_area(
-        "Ad account ID(s)",
-        value=creds["account"],
-        placeholder="act_1234567890\nact_9876543210",
-        height=80,
-        help="One per line, or separated by commas. Not a secret — each is in "
-             "your Ads Manager URL, with or without the act_ prefix. Spend from "
-             "every account is summed per campaign. Set META_AD_ACCOUNT_ID in "
-             ".env (a list works) to have them prefilled on every start.",
-    ).strip()
-    _accounts = PNL.parse_accounts(ad_account)
-    if len(_accounts) > 1:
-        st.sidebar.caption(
-            f"**{len(_accounts)} accounts** — "
-            + " · ".join(PNL.mask_account(a) for a in _accounts)
+# Collapsed by default — a settings panel most sessions only open once, same
+# treatment as Pipeline health below it. Title carries just enough to decide
+# whether to open it without opening it.
+_meta_title = ("Meta Ads spend — " + ("connected" if creds["has_token"] else "not configured"))
+with st.sidebar.expander(_meta_title, expanded=not creds["has_token"]):
+    if not creds["has_token"]:
+        st.error(
+            f"**No access token found.** Create a `{PNL.ENV_FILENAME}` file next to "
+            f"`app.py` containing one line:\n\n"
+            f"```\n{PNL.TOKEN_KEY}=your_token_here\n```\n\n"
+            "Use a System User token with `ads_read`. The file is gitignored and is "
+            "only ever read, never written — the token is never shown on this page.",
+            icon="🔑",
+        )
+        st.caption(
+            "Marketing Spend, ROI and ROAS stay blank until this is set. Every "
+            "other number on the page is unaffected."
+        )
+    else:
+        # Several accounts, not one. A seller can run two or three inside a month —
+        # an account gets restricted and the spend moves, or a media buyer runs
+        # their own. Reading only the first under-reports Marketing Spend and
+        # flatters every Profit figure on the page.
+        ad_account = st.text_area(
+            "Ad account ID(s)",
+            value=creds["account"],
+            placeholder="act_1234567890\nact_9876543210",
+            height=80,
+            help="One per line, or separated by commas. Not a secret — each is in "
+                 "your Ads Manager URL, with or without the act_ prefix. Spend from "
+                 "every account is summed per campaign. Set META_AD_ACCOUNT_ID in "
+                 ".env (a list works) to have them prefilled on every start.",
+        ).strip()
+        _accounts = PNL.parse_accounts(ad_account)
+        if len(_accounts) > 1:
+            st.caption(
+                f"**{len(_accounts)} accounts** — "
+                + " · ".join(PNL.mask_account(a) for a in _accounts)
+            )
+
+        # Meta's API reports spend NET of GST — ₹10,000 in Ads Manager is billed as
+        # ₹11,800. The P&L measures cash out, so the tax is added back before the
+        # spend reaches any calculation.
+        gst_pct = st.number_input(
+            "GST on ad spend (%)", min_value=0.0, max_value=100.0,
+            value=PNL.META_GST_RATE * 100.0, step=0.5, format="%.1f",
+            help="Meta reports spend excluding GST; your invoice includes it. This "
+                 "is added back so Marketing Spend is what actually left the bank. "
+                 "Set it to 0 if you claim this GST as input tax credit — then the "
+                 "net figure is your true cost of advertising.",
         )
 
-    # Meta's API reports spend NET of GST — ₹10,000 in Ads Manager is billed as
-    # ₹11,800. The P&L measures cash out, so the tax is added back before the
-    # spend reaches any calculation.
-    gst_pct = st.sidebar.number_input(
-        "GST on ad spend (%)", min_value=0.0, max_value=100.0,
-        value=PNL.META_GST_RATE * 100.0, step=0.5, format="%.1f",
-        help="Meta reports spend excluding GST; your invoice includes it. This "
-             "is added back so Marketing Spend is what actually left the bank. "
-             "Set it to 0 if you claim this GST as input tax credit — then the "
-             "net figure is your true cost of advertising.",
-    )
+        if st.button("Refresh spend from Meta", **_full_width(st.button)):
+            fetch_meta_cached.clear()
+            fetch_regions_cached.clear()
 
-    if st.sidebar.button("Refresh spend from Meta", **_full_width(st.button)):
-        fetch_meta_cached.clear()
-        fetch_regions_cached.clear()
-
-if creds["has_token"] and not ad_account:
-    st.sidebar.info(
-        "Enter one or more ad account IDs above to fetch spend. The token "
-        "is loaded "
-        f"from `{creds['source']}` and ready.",
-        icon="🔢",
-    )
-elif creds["has_token"]:
-    _gst = float(gst_pct) / 100.0
-    # A tuple, so the cache key changes when an account is added or removed.
-    _acct_key = tuple(PNL.parse_accounts(ad_account))
-    meta_df = fetch_meta_cached(creds["token"], _acct_key, _since, _until, _gst)
-    region_df = fetch_regions_cached(creds["token"], _acct_key, _since, _until,
-                                     _gst)
-
-    _err = None if meta_df is None else meta_df.attrs.get("error")
-    if meta_df is not None and not meta_df.empty:
-        st.sidebar.success(
-            f"Live · {len(meta_df)} campaigns · "
-            f"{PNL.format_inr(meta_df['campaign_spend'].sum())}"
-            + (f" · {len(_acct_key)} accounts" if len(_acct_key) > 1 else "")
-            + f"\n\n`{_window}`",
-            icon="✅",
+    if creds["has_token"] and not ad_account:
+        st.info(
+            "Enter one or more ad account IDs above to fetch spend. The token "
+            "is loaded "
+            f"from `{creds['source']}` and ready.",
+            icon="🔢",
         )
-        # Per-account breakdown. With several accounts the total alone hides an
-        # account that returned nothing, which looks identical to an account
-        # that genuinely spent nothing.
-        _per = meta_df.attrs.get("accounts") or []
-        if len(_per) > 1:
-            with st.sidebar.expander("Spend by ad account", expanded=False):
+    elif creds["has_token"]:
+        _gst = float(gst_pct) / 100.0
+        # A tuple, so the cache key changes when an account is added or removed.
+        _acct_key = tuple(PNL.parse_accounts(ad_account))
+        meta_df = fetch_meta_cached(creds["token"], _acct_key, _since, _until, _gst)
+        region_df = fetch_regions_cached(creds["token"], _acct_key, _since, _until,
+                                         _gst)
+
+        _err = None if meta_df is None else meta_df.attrs.get("error")
+        if meta_df is not None and not meta_df.empty:
+            st.success(
+                f"Live · {len(meta_df)} campaigns · "
+                f"{PNL.format_inr(meta_df['campaign_spend'].sum())}"
+                + (f" · {len(_acct_key)} accounts" if len(_acct_key) > 1 else "")
+                + f"\n\n`{_window}`",
+                icon="✅",
+            )
+            # Per-account breakdown. With several accounts the total alone hides an
+            # account that returned nothing, which looks identical to an account
+            # that genuinely spent nothing. Plain text, not a nested expander —
+            # Streamlit refuses an expander inside an expander, and this is
+            # already one fold deep.
+            _per = meta_df.attrs.get("accounts") or []
+            if len(_per) > 1:
+                st.caption("**Spend by ad account:**")
                 for row in _per:
                     if row["ok"]:
                         st.markdown(
@@ -1031,38 +1098,38 @@ elif creds["has_token"]:
                             f"**{PNL.mask_account(row['account'])}** — "
                             f"failed  \n`{str(row['error'])[:110]}`"
                         )
-        if meta_df.attrs.get("partial"):
-            st.sidebar.warning(
-                "**Some accounts did not return spend.** Marketing Spend below "
-                "covers only the ones that did, so Profit is optimistic by "
-                f"whatever the rest spent.  \n\n`{meta_df.attrs['partial'][:200]}`",
-                icon="⚠️",
-            )
-    else:
-        st.sidebar.warning(
-            f"Meta call failed — {_err or 'no data returned'}", icon="⚠️")
-        meta_df = None
+            if meta_df.attrs.get("partial"):
+                st.warning(
+                    "**Some accounts did not return spend.** Marketing Spend below "
+                    "covers only the ones that did, so Profit is optimistic by "
+                    f"whatever the rest spent.  \n\n`{meta_df.attrs['partial'][:200]}`",
+                    icon="⚠️",
+                )
+        else:
+            st.warning(
+                f"Meta call failed — {_err or 'no data returned'}", icon="⚠️")
+            meta_df = None
 
-    _rerr = None if region_df is None else region_df.attrs.get("error")
-    if region_df is not None and not region_df.empty:
-        st.sidebar.success(
-            f"Regions · {region_df['state'].nunique()} · "
-            f"{PNL.format_inr(region_df['region_spend'].sum())}",
-            icon="🗺️",
+        _rerr = None if region_df is None else region_df.attrs.get("error")
+        if region_df is not None and not region_df.empty:
+            st.success(
+                f"Regions · {region_df['state'].nunique()} · "
+                f"{PNL.format_inr(region_df['region_spend'].sum())}",
+                icon="🗺️",
+            )
+        else:
+            if _rerr:
+                st.info(
+                    f"No regional breakdown — {_rerr[:120]}. The State tab will "
+                    "fall back to prorating campaign spend.",
+                    icon="ℹ️",
+                )
+            region_df = None
+
+        st.caption(
+            f"Token from `{creds['source']}` · account "
+            f"`{PNL.mask_account(ad_account)}` · window `{_window}`"
         )
-    else:
-        if _rerr:
-            st.sidebar.info(
-                f"No regional breakdown — {_rerr[:120]}. The State tab will "
-                "fall back to prorating campaign spend.",
-                icon="ℹ️",
-            )
-        region_df = None
-
-    st.sidebar.caption(
-        f"Token from `{creds['source']}` · account "
-        f"`{PNL.mask_account(ad_account)}` · window `{_window}`"
-    )
 
 region_spend = PNL.region_spend_map(region_df)
 filtered = PNL.attach_meta_spend(filtered, meta_df)
@@ -1078,18 +1145,29 @@ health = filtered.attrs.get("health", health)
 # ---------------------------------------------------------------------------
 
 st.sidebar.divider()
-st.sidebar.subheader("Pipeline health")
-st.sidebar.caption(
-    "Whole book, before filters. The banners on the page describe the filtered "
-    "view instead."
-)
 
 _camp_ids = set(filtered.loc[filtered["campaign_id"].ne(PNL.ORGANIC), "campaign_id"])
 _meta_ids = (set(meta_df["campaign_id"].astype(str).str.strip())
              if meta_df is not None and len(meta_df) else set())
 
-st.sidebar.markdown(
-    f"""<div class="health-line">
+# A count in the title, not the raw dump, is what a reader decides from before
+# opening it — same reasoning as "Data quality — N notes" below the fold.
+_health_flags = sum(1 for _k in (
+    "cost_misses", "duplicate_orders", "fship_duplicate_orders",
+    "tov_disagreements", "uuid_sku_lines_dropped",
+) if health.get(_k))
+_health_title = "Pipeline health" + (
+    f" — {_health_flags} flag{'s' if _health_flags != 1 else ''}"
+    if _health_flags else " — clean"
+)
+
+with st.sidebar.expander(_health_title, expanded=False):
+    st.caption(
+        "Whole book, before filters. The banners on the page describe the "
+        "filtered view instead."
+    )
+    st.markdown(
+        f"""<div class="health-line">
     profile &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
     <b>{health.get('profile_label', '—')}</b><br>
     freight scope &nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('shipping_scope', '—')}</b><br>
@@ -1134,11 +1212,12 @@ st.sidebar.markdown(
     no fship record &nbsp;<b>{health.get('orders_without_fship', 0):,}</b><br>
     blocked metrics &nbsp;&nbsp;<b>{', '.join(health.get('blocked', [])) or 'none'}</b>
     </div>""",
-    unsafe_allow_html=True,
-)
-if health.get("cost_misses"):
-    with st.sidebar.expander(f"{health['cost_misses']} uncosted SKU refs"):
-        st.caption("Treated as ₹0 cost, which overstates CM1 for their orders.")
+        unsafe_allow_html=True,
+    )
+    if health.get("cost_misses"):
+        # Plain text, not a nested expander — already one fold deep here.
+        st.markdown(f"**{health['cost_misses']} uncosted SKU refs** — "
+                    "treated as ₹0 cost, which overstates CM1 for their orders.")
         st.code("\n".join(health.get("missing_skus", [])) or "—")
 
 
@@ -1611,45 +1690,63 @@ _gmv, _nmv = totals.get("shipped_gmv", 0.0), totals["nmv"]
 _kept = (_nmv / _gmv * 100.0) if _gmv else 0.0
 
 k1, k2, k3, k4, k5, k6 = st.columns(6)
-k1.metric("GMV (shipped)", PNL.format_inr(_gmv),
-          help="Σ order value of every order that left the warehouse — "
-               "delivered, in transit, returned and RTO. Cancelled and "
-               "never-dispatched orders are excluded: nothing shipped, so "
-               "nothing was risked.")
-k2.metric("NMV (delivered)", PNL.format_inr(_nmv),
-          delta=f"{_kept:.1f}% of GMV", delta_color="off",
-          help="Σ order value of delivered orders only — the money that "
-               "stayed. The gap to GMV is revenue that shipped and came back.")
-k3.metric("CM1" if not _cm1_blocked else "CM1 (blocked)",
-          PNL.format_inr(totals["cm1"]),
-          delta=_of_nmv(totals["cm1_pct"]), delta_color="off",
-          help=("Not computable from the data supplied — see the panel above."
-                if _cm1_blocked else "NMV − COGS"))
-k4.metric("CM2" if not _cm1_blocked else "CM2 (excl. COGS)",
-          PNL.format_inr(totals["cm2"]),
-          delta=_of_nmv(totals["cm2_pct"]), delta_color="off",
-          help=(f"NMV − Logistic Spend, with product cost excluded because it "
-                f"is not computable. {_scope_note}"
-                if _cm1_blocked else f"CM1 − Logistic Spend. {_scope_note}"))
-k5.metric("Profit (CM3)" if not _cm1_blocked else "Profit (excl. COGS)",
-          PNL.format_inr(totals["profit"]),
-          delta=_of_nmv(totals["profit_pct"]), delta_color="off",
-          help=(("CM2 − Marketing Spend, with product cost excluded because it "
-                 "cannot be computed. Treat this as an upper bound on profit, "
-                 "not a margin."
-                 if _cm1_blocked else "CM2 − Marketing Spend")
-                + (f" Marketing Spend includes {gst_pct:g}% GST."
-                   if gst_pct else " Marketing Spend excludes GST.")))
-k6.metric("ROAS (GMV)", PNL.format_ratio(totals.get("roas_gmv")),
-          delta=f"{PNL.format_ratio(totals['roas'])} on NMV", delta_color="off",
-          help="Shipped revenue ÷ Marketing Spend. Deliberately gross: it "
-               "measures what the ads set in motion, not what you kept. The "
-               "delta shows the same ratio on delivered revenue — the distance "
-               "between the two is your RTO rate. Profit and Profit % are what "
-               "tell you whether a campaign actually made money."
-               + (f" Note the denominator is GST-inclusive, so this reads "
-                  f"{gst_pct:g}% lower than the ROAS in Ads Manager."
-                  if gst_pct else ""))
+
+with k1, st.container(border=True):
+    _kpi_icon("accent", _ICON_COIN)
+    st.metric("GMV (shipped)", PNL.format_inr(_gmv),
+              help="Σ order value of every order that left the warehouse — "
+                   "delivered, in transit, returned and RTO. Cancelled and "
+                   "never-dispatched orders are excluded: nothing shipped, so "
+                   "nothing was risked.")
+with k2, st.container(border=True):
+    _kpi_icon("accent", _ICON_COIN)
+    st.metric("NMV (delivered)", PNL.format_inr(_nmv),
+              delta=f"{_kept:.1f}% of GMV", delta_color="off",
+              help="Σ order value of delivered orders only — the money that "
+                   "stayed. The gap to GMV is revenue that shipped and came back.")
+with k3, st.container(border=True):
+    _kpi_icon("good", _ICON_LAYERS)
+    st.metric("CM1" if not _cm1_blocked else "CM1 (blocked)",
+              PNL.format_inr(totals["cm1"]),
+              delta=_of_nmv(totals["cm1_pct"]), delta_color="off",
+              help=("Not computable from the data supplied — see the panel above."
+                    if _cm1_blocked else "NMV − COGS"))
+with k4, st.container(border=True):
+    _kpi_icon("good", _ICON_LAYERS)
+    st.metric("CM2" if not _cm1_blocked else "CM2 (excl. COGS)",
+              PNL.format_inr(totals["cm2"]),
+              delta=_of_nmv(totals["cm2_pct"]), delta_color="off",
+              help=(f"NMV − Logistic Spend, with product cost excluded because it "
+                    f"is not computable. {_scope_note}"
+                    if _cm1_blocked else f"CM1 − Logistic Spend. {_scope_note}"))
+with k5, st.container(border=True):
+    # The one tile whose icon tone is computed from the live figure, the same
+    # way the table's colour_profit() already does — not a static per-tile
+    # colour, a real read of totals["profit"] at render time.
+    _profit_up = totals["profit"] >= 0
+    _kpi_icon("good" if _profit_up else "bad",
+              _ICON_TREND_UP if _profit_up else _ICON_TREND_DOWN)
+    st.metric("Profit (CM3)" if not _cm1_blocked else "Profit (excl. COGS)",
+              PNL.format_inr(totals["profit"]),
+              delta=_of_nmv(totals["profit_pct"]), delta_color="off",
+              help=(("CM2 − Marketing Spend, with product cost excluded because it "
+                     "cannot be computed. Treat this as an upper bound on profit, "
+                     "not a margin."
+                     if _cm1_blocked else "CM2 − Marketing Spend")
+                    + (f" Marketing Spend includes {gst_pct:g}% GST."
+                       if gst_pct else " Marketing Spend excludes GST.")))
+with k6, st.container(border=True):
+    _kpi_icon("accent", _ICON_TARGET)
+    st.metric("ROAS (GMV)", PNL.format_ratio(totals.get("roas_gmv")),
+              delta=f"{PNL.format_ratio(totals['roas'])} on NMV", delta_color="off",
+              help="Shipped revenue ÷ Marketing Spend. Deliberately gross: it "
+                   "measures what the ads set in motion, not what you kept. The "
+                   "delta shows the same ratio on delivered revenue — the distance "
+                   "between the two is your RTO rate. Profit and Profit % are what "
+                   "tell you whether a campaign actually made money."
+                   + (f" Note the denominator is GST-inclusive, so this reads "
+                      f"{gst_pct:g}% lower than the ROAS in Ads Manager."
+                      if gst_pct else ""))
 
 # GMV counts In Transit orders, and under the ziron profile those are precisely
 # the ones the courier has no record of — they are "shipped" only because the
