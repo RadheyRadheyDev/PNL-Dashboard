@@ -1518,7 +1518,7 @@ elif _ingested and _unmatched / _ingested > 0.5:
         left.code("\n".join(order_df["order_id"].head(4).tolist()) or "(none)", language=None)
         right.markdown("**Order IDs in the fulfilment file**")
         _f = frames.get("fship", pd.DataFrame())
-        _fcol = PNL._pick_column(_f, *PNL.SOURCE_SCHEMA["fship"]["Order ID"]) if len(_f) else None
+        _fcol = PNL._pick_column(_f, *PNL.profile_schema(profile)["fship"]["Order ID"]) if len(_f) else None
         right.code(
             "\n".join(_f[_fcol].astype(str).head(4).tolist()) if _fcol else "(none)",
             language=None,
