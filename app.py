@@ -14,6 +14,7 @@ then expose it with:
 from __future__ import annotations
 
 import inspect
+import textwrap
 
 from pathlib import Path
 
@@ -1185,51 +1186,56 @@ with st.sidebar.expander(_health_title, expanded=False):
         "filtered view instead."
     )
     st.markdown(
-        f"""<div class="health-line">
-    profile &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-    <b>{health.get('profile_label', '—')}</b><br>
-    freight scope &nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('shipping_scope', '—')}</b><br>
-    orders ingested &nbsp;&nbsp;<b>{health.get('orders_ingested', 0):,}</b><br>
-    in current view &nbsp;&nbsp;<b>{len(filtered):,}</b><br>
-    matched to shipping <b>{health.get('orders_matched_shipping', 0):,}</b>
-    ({health.get('shipping_coverage_pct', 0.0):.1f}%)<br>
-    status by fulfilment <b>{health.get('orders_resolved_by_fulfilment', 0):,}</b><br>
-    {("by column letter &nbsp;<b>" + ", ".join(health["positional_roles"]) + "</b><br>")
-     if health.get("positional_roles") else ""}
-    {("dup fship orders &nbsp;<b>" + f"{health['fship_duplicate_orders']:,}" + "</b><br>")
-     if health.get("fship_duplicate_orders") else ""}
-    {("dup orders dropped <b>" + f"{health['duplicate_orders']:,}" + "</b><br>")
-     if health.get("duplicate_orders") else ""}
-    {("dup AWB rows &nbsp;&nbsp;&nbsp;<b>" + f"{health['freight_rows_deduped']:,}" + "</b><br>")
-     if health.get("freight_rows_deduped") else ""}
-    {("value from fship &nbsp;<b>" + f"{health['tov_from_fulfilment']:,}" + "</b><br>")
-     if health.get("tov_from_fulfilment") else ""}
-    {("shopify join &nbsp;&nbsp;&nbsp;&nbsp;<b>" + str(health["shopify_join_column"])
-      + "</b> " + str(health.get("shopify_join_matches", {})) + "<br>")
-     if health.get("shopify_join_column") else ""}
-    {("shopify line rows &nbsp;<b>" + f"{health['shopify_line_item_rows']:,}"
-      + "</b> collapsed<br>") if health.get("shopify_line_item_rows") else ""}
-    {("utm campaigns &nbsp;&nbsp;&nbsp;<b>" + f"{health['shopify_campaigns_applied']:,}"
-      + "</b> orders<br>") if health.get("shopify_campaigns_applied") else ""}
-    {("value disagrees &nbsp;&nbsp;<b>" + f"{health['tov_disagreements']:,}"
-      + "</b> orders · <b>" + PNL.format_inr(health.get('tov_delta', 0.0))
-      + "</b><br>")
-     if health.get("tov_disagreements") else ""}
-    status by fallback &nbsp;<b>{health.get('orders_resolved_by_fallback', 0):,}</b><br>
-    campaigns matched &nbsp;<b>{len(_camp_ids & _meta_ids):,}</b>
-    of <b>{len(_camp_ids):,}</b><br>
-    geography &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('orders_with_state', 0):,}</b>
-    orders · <b>{health.get('distinct_states', 0)}</b> states ·
-    <b>{health.get('state_gmv_pct', 0.0):.1f}%</b> of NMV<br>
-    SKU refs exploded &nbsp;<b>{health.get('sku_refs_exploded', 0):,}</b><br>
-    freight lines &nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('freight_rows', 0):,}</b>
-    → <b>{health.get('orders_with_freight', 0):,}</b> orders<br>
-    cost misses &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('cost_misses', 0):,}</b><br>
-    {("phantom lines &nbsp;&nbsp;&nbsp;<b>" + f"{health['uuid_sku_lines_dropped']:,}" + "</b> dropped<br>")
-     if health.get("uuid_sku_lines_dropped") else ""}
-    no fship record &nbsp;<b>{health.get('orders_without_fship', 0):,}</b><br>
-    blocked metrics &nbsp;&nbsp;<b>{', '.join(health.get('blocked', [])) or 'none'}</b>
-    </div>""",
+        # Markdown reads 4-space-indented lines as a code block, which stops
+        # unsafe_allow_html from being honoured and shows the raw tags —
+        # dedent so the lines below (kept indented for readability in the
+        # source) don't trigger that.
+        textwrap.dedent(f"""\
+        <div class="health-line">
+        profile &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+        <b>{health.get('profile_label', '—')}</b><br>
+        freight scope &nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('shipping_scope', '—')}</b><br>
+        orders ingested &nbsp;&nbsp;<b>{health.get('orders_ingested', 0):,}</b><br>
+        in current view &nbsp;&nbsp;<b>{len(filtered):,}</b><br>
+        matched to shipping <b>{health.get('orders_matched_shipping', 0):,}</b>
+        ({health.get('shipping_coverage_pct', 0.0):.1f}%)<br>
+        status by fulfilment <b>{health.get('orders_resolved_by_fulfilment', 0):,}</b><br>
+        {("by column letter &nbsp;<b>" + ", ".join(health["positional_roles"]) + "</b><br>")
+         if health.get("positional_roles") else ""}
+        {("dup fship orders &nbsp;<b>" + f"{health['fship_duplicate_orders']:,}" + "</b><br>")
+         if health.get("fship_duplicate_orders") else ""}
+        {("dup orders dropped <b>" + f"{health['duplicate_orders']:,}" + "</b><br>")
+         if health.get("duplicate_orders") else ""}
+        {("dup AWB rows &nbsp;&nbsp;&nbsp;<b>" + f"{health['freight_rows_deduped']:,}" + "</b><br>")
+         if health.get("freight_rows_deduped") else ""}
+        {("value from fship &nbsp;<b>" + f"{health['tov_from_fulfilment']:,}" + "</b><br>")
+         if health.get("tov_from_fulfilment") else ""}
+        {("shopify join &nbsp;&nbsp;&nbsp;&nbsp;<b>" + str(health["shopify_join_column"])
+          + "</b> " + str(health.get("shopify_join_matches", {})) + "<br>")
+         if health.get("shopify_join_column") else ""}
+        {("shopify line rows &nbsp;<b>" + f"{health['shopify_line_item_rows']:,}"
+          + "</b> collapsed<br>") if health.get("shopify_line_item_rows") else ""}
+        {("utm campaigns &nbsp;&nbsp;&nbsp;<b>" + f"{health['shopify_campaigns_applied']:,}"
+          + "</b> orders<br>") if health.get("shopify_campaigns_applied") else ""}
+        {("value disagrees &nbsp;&nbsp;<b>" + f"{health['tov_disagreements']:,}"
+          + "</b> orders · <b>" + PNL.format_inr(health.get('tov_delta', 0.0))
+          + "</b><br>")
+         if health.get("tov_disagreements") else ""}
+        status by fallback &nbsp;<b>{health.get('orders_resolved_by_fallback', 0):,}</b><br>
+        campaigns matched &nbsp;<b>{len(_camp_ids & _meta_ids):,}</b>
+        of <b>{len(_camp_ids):,}</b><br>
+        geography &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('orders_with_state', 0):,}</b>
+        orders · <b>{health.get('distinct_states', 0)}</b> states ·
+        <b>{health.get('state_gmv_pct', 0.0):.1f}%</b> of NMV<br>
+        SKU refs exploded &nbsp;<b>{health.get('sku_refs_exploded', 0):,}</b><br>
+        freight lines &nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('freight_rows', 0):,}</b>
+        → <b>{health.get('orders_with_freight', 0):,}</b> orders<br>
+        cost misses &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<b>{health.get('cost_misses', 0):,}</b><br>
+        {("phantom lines &nbsp;&nbsp;&nbsp;<b>" + f"{health['uuid_sku_lines_dropped']:,}" + "</b> dropped<br>")
+         if health.get("uuid_sku_lines_dropped") else ""}
+        no fship record &nbsp;<b>{health.get('orders_without_fship', 0):,}</b><br>
+        blocked metrics &nbsp;&nbsp;<b>{', '.join(health.get('blocked', [])) or 'none'}</b>
+        </div>"""),
         unsafe_allow_html=True,
     )
     if health.get("cost_misses"):
