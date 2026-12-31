@@ -22,6 +22,7 @@ import pandas as pd
 import streamlit as st
 
 import PNL
+import cloud_ui
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
@@ -379,6 +380,8 @@ st.markdown(
 def _require_access() -> None:
     import hmac
 
+    if user is not None:
+        return                              # already signed in by name
     secret = PNL.load_setting(PNL.GATE_KEY, Path(__file__).resolve().parent)
     if not secret:
         return                              # no password configured — open
@@ -416,6 +419,13 @@ def _require_access() -> None:
     )
     st.stop()
 
+
+# Hosted mode (Supabase configured): named users, and one party at a time.
+# Otherwise the app behaves exactly as it always has on a single PC.
+CLOUD = cloud_ui.enabled()
+user = party = None
+if CLOUD:
+    user = cloud_ui.require_login()
 
 _require_access()
 
@@ -524,6 +534,14 @@ def fetch_shopify_cached(domain: str, token: str, since: str | None,
 # Sidebar — sources
 # ---------------------------------------------------------------------------
 
+if CLOUD:
+    # The party picker sits on top but runs last: it stops the page until a
+    # party is chosen, and logging out must work before that.
+    _party_box = st.sidebar.container()
+    cloud_ui.account_panel(user)
+    st.sidebar.divider()
+    party = cloud_ui.pick_party(user, _party_box)
+
 st.sidebar.title("Data sources")
 
 # The aggregator choice comes FIRST and decides which slots exist.
@@ -556,7 +574,9 @@ _profile_choices = [PNL.PROFILES[p]["label"] for p in PNL.PROFILES] + ["Auto-det
 _picked = st.sidebar.selectbox(
     "Which aggregator produced these files?",
     _profile_choices,
-    index=_profile_choices.index(PNL.PROFILES["ziron"]["label"]),
+    index=_profile_choices.index(
+        PNL.PROFILES[party["profile"] if party else "ziron"]["label"]),
+    key=f"profile_{party['id']}" if party else None,
     help="This decides which files are asked for and how every column is read. "
          "Fship splits fulfilment and courier billing across two exports; "
          "Shiprocket puts both in one. Auto-detect guesses from the headers "
@@ -576,6 +596,9 @@ st.sidebar.caption(
 )
 st.sidebar.divider()
 st.sidebar.caption(
+    "Uploads are saved for every user and stay after a restart. A new upload "
+    "becomes the one shown; older ones are kept and can be picked again."
+    if CLOUD else
     f"Files in `{LIVE_DIR.name}/` load automatically on every start — put a "
     "seller's real exports there once and you never need to upload again. An "
     "upload here overrides one for the current session only. Nothing leaves "
@@ -599,7 +622,9 @@ source_api: set[str] = set()
 shopify_creds = PNL.load_shopify_credentials(Path(__file__).resolve().parent)
 shopify_orders_live: pd.DataFrame | None = None
 _since_s = _until_s = None
-if profile == "shopify":
+# One store is configured for the whole server, so with several parties its
+# orders would appear under the wrong one. Hosted mode takes the CSV instead.
+if profile == "shopify" and not CLOUD:
     with st.sidebar.expander(
         "Fetch Orders from Shopify (instead of uploading)",
         expanded=not shopify_creds["found"],
@@ -685,14 +710,19 @@ for key, filename, label, headers in SOURCES:
         source_notes[key] = "not used by this aggregator"
         continue
 
-    uploaded = _uploads.file_uploader(
+    uploaded = None if CLOUD else _uploads.file_uploader(
         label,
         type=["csv", "xlsx", "xls", "txt", "tsv"],
         key=f"upload_{key}",
         help=f"Expected headers — {headers}. CSV or Excel; the file is read by "
              f"content, so a mislabelled extension is fine.",
     )
-    if uploaded is not None:
+    if CLOUD:
+        frame, keys[key], source_labels[key], note, error = cloud_ui.load_slot(
+            _uploads, user, party, key, label, headers)
+        frames[key] = frame
+        source_live.add(key)
+    elif uploaded is not None:
         payload = uploaded.getvalue()
         frame, note, error = read_upload(payload, uploaded.name)
         frames[key], keys[key] = frame, payload
@@ -812,7 +842,8 @@ missing = [label for (key, _, label, _) in SOURCES
 if missing:
     st.sidebar.error(
         "No data for: " + ", ".join(missing) +
-        ". Run `python make_sample_data.py` to create the bundled samples."
+        (". Upload under “Data files” above." if CLOUD else
+         ". Run `python make_sample_data.py` to create the bundled samples.")
     )
 
 _sample_only = [label for (key, _, label, _) in SOURCES
@@ -840,6 +871,12 @@ with st.sidebar.expander("Active sources", expanded=bool(read_errors)):
             f"**{label}** — `{_tag}` {source_labels[key]}  \n"
             f"`{len(frames[key]):,} rows · {note}`"
         )
+
+if CLOUD and frames["orders"].empty:
+    st.title(f"D2C Profitability — {party['name']}")
+    st.info("No orders to show for this party. Upload the files under "
+            "“Data files” in the sidebar.")
+    st.stop()
 
 # Auto-detect was chosen: every slot has now been read, so the headers can
 # decide. Shown rather than hidden, because it changes which file every number
@@ -1041,7 +1078,8 @@ with st.sidebar.expander(_meta_title, expanded=not creds["has_token"]):
         # flatters every Profit figure on the page.
         ad_account = st.text_area(
             "Ad account ID(s)",
-            value=creds["account"],
+            value=party["meta_accounts"] if CLOUD else creds["account"],
+            key=f"meta_{party['id']}" if CLOUD else None,
             placeholder="act_1234567890\nact_9876543210",
             height=80,
             help="One per line, or separated by commas. Not a secret — each is in "
@@ -1049,6 +1087,13 @@ with st.sidebar.expander(_meta_title, expanded=not creds["has_token"]):
                  "every account is summed per campaign. Set META_AD_ACCOUNT_ID in "
                  ".env (a list works) to have them prefilled on every start.",
         ).strip()
+        if CLOUD and ad_account != party["meta_accounts"]:
+            if st.button("Save ad accounts for this party"):
+                try:
+                    cloud_ui.save_accounts(party, ad_account)
+                    st.rerun()
+                except cloud_ui.cs.StoreError as exc:
+                    st.error(str(exc))
         _accounts = PNL.parse_accounts(ad_account)
         if len(_accounts) > 1:
             st.caption(
@@ -1257,7 +1302,7 @@ totals = PNL.build_totals(filtered, profile, blocked)
 view = PNL.view_health(filtered, health)
 cost_basis = view.get("cost_basis", cost_basis)
 
-st.title("D2C Profitability")
+st.title(f"D2C Profitability — {party['name']}" if CLOUD else "D2C Profitability")
 
 render_schema_problems(schema)
 
